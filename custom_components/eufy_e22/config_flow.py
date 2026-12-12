@@ -89,7 +89,6 @@ class EufyLightsConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Log in to the eufy account and find its lights."""
         errors: dict[str, str] = {}
-        placeholders: dict[str, str] = {}
 
         if user_input is not None:
             email = user_input[CONF_EMAIL].strip()
@@ -112,11 +111,11 @@ class EufyLightsConfigFlow(ConfigFlow, domain=DOMAIN):
             except EufyLifeNoLightsError:
                 errors["base"] = "no_lights"
             except EufyLifeCloudError as err:
+                _LOGGER.warning("eufy cloud setup failed: %s", err)
                 errors["base"] = "cannot_connect"
-                placeholders["detail"] = str(err)[:300]
             except (aiohttp.ClientError, TimeoutError) as err:
+                _LOGGER.warning("eufy cloud request failed: %r", err)
                 errors["base"] = "cannot_connect"
-                placeholders["detail"] = err.__class__.__name__
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Unexpected error during cloud login")
                 errors["base"] = "unknown"
@@ -145,7 +144,6 @@ class EufyLightsConfigFlow(ConfigFlow, domain=DOMAIN):
                 or {CONF_COUNTRY: self.hass.config.country or DEFAULT_COUNTRY},
             ),
             errors=errors,
-            description_placeholders=placeholders,
         )
 
     async def async_step_bluetooth(
