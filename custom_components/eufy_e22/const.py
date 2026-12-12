@@ -25,6 +25,12 @@ TRANSPORT_BLUETOOTH = "bluetooth"
 
 # The cloud service of the Eufy Life app.
 AUTH_API_BASE_URL = "https://home-api.eufylife.com/v1"
+# The app used the first host for years. Eufy is moving accounts to a new backend,
+# so try the second host as well.
+LOGIN_BASE_URLS = (
+    "https://home-api.eufylife.com/v1",
+    "https://api.eufylife.com/v1",
+)
 LIGHT_API_BASE_URL = "https://aiot-light-api-pr.eufylife.com"
 CLIENT_ID = "eufy-app"
 CLIENT_SECRET = "8FHf22gaTKu7MZXqz5zytw"

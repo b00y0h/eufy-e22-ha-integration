@@ -68,6 +68,11 @@ If it still does not appear, check these points:
   nothing. Remove them and restart.
 - Open **Settings → System → Logs** and search for `eufy_e22`.
 
+If the setup form says **Cannot reach the eufy cloud**, the login service returned an
+HTTP error. The text after the colon names the host and the status. Eufy moved
+accounts to a new backend in 2026, and the old login host may answer with `404` for
+some accounts. Send that line in an issue.
+
 ## What you can control
 
 | Feature | Cloud | Bluetooth |

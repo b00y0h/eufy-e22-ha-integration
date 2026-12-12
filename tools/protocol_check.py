@@ -350,6 +350,73 @@ async def state_check() -> None:
 
 asyncio.run(state_check())
 
+print("14. cloud login")
+
+
+class FakeResponse:
+    """Answer of a fake HTTP server."""
+
+    def __init__(self, status: int, text: str) -> None:
+        self.status = status
+        self._text = text
+
+    async def text(self) -> str:
+        return self._text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+class FakeSession:
+    """Give one answer per call, in order."""
+
+    def __init__(self, answers: list[tuple[int, str]]) -> None:
+        self.answers = list(answers)
+        self.urls: list[str] = []
+
+    def post(self, url, **_kwargs):
+        self.urls.append(url)
+        return FakeResponse(*self.answers.pop(0))
+
+
+async def login_check() -> None:
+    good = __import__("json").dumps(
+        {
+            "res_code": 1,
+            "access_token": "token",
+            "user_id": "user",
+            "user_center_id": "center",
+            "user_center_token": "center-token",
+            "expires_in": 100,
+        }
+    )
+    session = FakeSession([(404, "gone"), (200, good)])
+    auth = await c.async_login(session, "e", "p", "GB")
+    check("login tries the second host", len(session.urls) == 2, str(session.urls))
+    check("login uses the account token", auth["access_token"] == "token")
+
+    session = FakeSession([(401, "{}")])
+    try:
+        await c.async_login(session, "e", "p", "GB")
+    except c.EufyLifeAuthError:
+        check("a 401 is an auth error", True)
+    else:
+        check("a 401 is an auth error", False)
+
+    session = FakeSession([(500, "x"), (500, "y")])
+    try:
+        await c.async_login(session, "e", "p", "GB")
+    except c.EufyLifeCloudError as err:
+        check("a dead service names its statuses", "HTTP 500" in str(err), str(err))
+    else:
+        check("a dead service names its statuses", False)
+
+
+asyncio.run(login_check())
+
 print()
 if failures:
     print(f"{len(failures)} FAILED")

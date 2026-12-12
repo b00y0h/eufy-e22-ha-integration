@@ -111,8 +111,12 @@ class EufyLightsConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_auth"
             except EufyLifeNoLightsError:
                 errors["base"] = "no_lights"
-            except (EufyLifeCloudError, aiohttp.ClientError, TimeoutError):
+            except EufyLifeCloudError as err:
                 errors["base"] = "cannot_connect"
+                placeholders["detail"] = str(err)[:300]
+            except (aiohttp.ClientError, TimeoutError) as err:
+                errors["base"] = "cannot_connect"
+                placeholders["detail"] = err.__class__.__name__
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Unexpected error during cloud login")
                 errors["base"] = "unknown"

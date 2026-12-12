@@ -41,10 +41,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .const import (
-    AUTH_API_BASE_URL,
     CLIENT_ID,
     CLIENT_SECRET,
     LIGHT_API_BASE_URL,
+    LOGIN_BASE_URLS,
     MODEL_E22,
     USER_AGENT_VERSION,
 )
@@ -705,7 +705,11 @@ async def async_login(
     password: str,
     country: str,
 ) -> dict[str, Any]:
-    """Log in to the eufy Life account and return its tokens."""
+    """Log in to the eufy Life account and return its tokens.
+
+    Try each known login host. Record the HTTP status of each try, so a failure
+    names its cause instead of hiding it.
+    """
     headers = {
         "Accept": "*/*",
         "User-Agent": f"EufyLife-Android-{USER_AGENT_VERSION}",
@@ -723,39 +727,68 @@ async def async_login(
         "ab": country.lower(),
         "un_subscribe_flag": True,
     }
-    async with session.post(
-        f"{AUTH_API_BASE_URL}/user/v2/email/login/",
-        headers=headers,
-        json=body,
-        timeout=aiohttp.ClientTimeout(total=30),
-    ) as response:
-        if response.status in (400, 401, 403):
-            raise EufyLifeAuthError("The account rejected the email or the password")
-        response.raise_for_status()
-        data = await response.json(content_type=None)
 
-    if not isinstance(data, dict):
-        raise EufyLifeCloudError("The login answer is not valid")
-    if data.get("res_code") != 1:
-        raise EufyLifeAuthError(str(data.get("res_code", "invalid response")))
+    failures: list[str] = []
+    for base in LOGIN_BASE_URLS:
+        url = f"{base}/user/v2/email/login/"
+        try:
+            async with session.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                status = response.status
+                text = await response.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            failures.append(f"{base}: {err.__class__.__name__}")
+            _LOGGER.warning("eufy login at %s failed: %s", base, err)
+            continue
 
-    access_token = data.get("access_token")
-    user_id = data.get("user_id")
-    if not isinstance(access_token, str) or not isinstance(user_id, str):
-        raise EufyLifeCloudError("The login answer has no token")
+        if status in (400, 401, 403):
+            raise EufyLifeAuthError(f"HTTP {status} from {base}")
+        if status != 200:
+            failures.append(f"{base}: HTTP {status}")
+            _LOGGER.warning("eufy login at %s gave HTTP %s", base, status)
+            continue
 
-    expires_in = data.get("expires_in", 2592000)
-    try:
-        expires_at = time.time() + int(expires_in)
-    except (TypeError, ValueError):
-        expires_at = time.time() + 2592000
-    return {
-        "access_token": access_token,
-        "user_id": user_id,
-        "user_center_id": data.get("user_center_id") or "",
-        "user_center_token": data.get("user_center_token") or "",
-        "expires_at": expires_at,
-    }
+        try:
+            data = json.loads(text)
+        except ValueError:
+            failures.append(f"{base}: answer is not JSON")
+            _LOGGER.warning("eufy login at %s gave no JSON: %.200s", base, text)
+            continue
+        if not isinstance(data, dict):
+            failures.append(f"{base}: answer has no object")
+            continue
+        if data.get("res_code") != 1:
+            _LOGGER.warning(
+                "eufy login at %s was refused: %s", base, data.get("res_code")
+            )
+            raise EufyLifeAuthError(str(data.get("res_code", "invalid response")))
+
+        access_token = data.get("access_token")
+        user_id = data.get("user_id")
+        if not isinstance(access_token, str) or not isinstance(user_id, str):
+            raise EufyLifeCloudError("The login answer has no token")
+
+        expires_in = data.get("expires_in", 2592000)
+        try:
+            expires_at = time.time() + int(expires_in)
+        except (TypeError, ValueError):
+            expires_at = time.time() + 2592000
+        # Log the field names only, never the values. This shows which tokens the
+        # account got, without putting a secret in the log.
+        _LOGGER.debug("eufy login worked at %s; fields: %s", base, sorted(data))
+        return {
+            "access_token": access_token,
+            "user_id": user_id,
+            "user_center_id": data.get("user_center_id") or "",
+            "user_center_token": data.get("user_center_token") or "",
+            "expires_at": expires_at,
+        }
+
+    raise EufyLifeCloudError("login failed: " + "; ".join(failures))
 
 
 # ---------------------------------------------------------------------- client
@@ -901,7 +934,13 @@ class EufyCloudClient:
             "Gtoken": hashlib.md5(
                 str(self._auth.get("user_center_id", "")).encode()
             ).hexdigest(),
-            "X-Auth-Token": str(self._auth.get("access_token", "")),
+            # The light service wants the account token of the app, not the
+            # access token. Fall back only when the app token is missing.
+            "X-Auth-Token": str(
+                self._auth.get("user_center_token")
+                or self._auth.get("access_token")
+                or ""
+            ),
             "X-Custom": '{"light_effect":"new"}',
             "App-Name": "eufy_life",
             "Model-Type": "PHONE",
