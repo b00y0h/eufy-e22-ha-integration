@@ -1,0 +1,74 @@
+# eufy Life Lights for Home Assistant
+
+Control eufy Life LED lights, such as the E22 (model T8L02), from Home Assistant.
+
+The integration has two ways to reach a light:
+
+- **eufy account (cloud)** — the same path as the Eufy Life app. This gives on/off,
+  brightness, colour and the effects of the eufy catalogue.
+- **Bluetooth (local)** — a direct link to the light, without the cloud. This gives
+  on/off, brightness, white and colour, but not the cloud effects.
+
+## How the light connects
+
+The E22 joins your Wi-Fi during setup over Bluetooth. After that the light keeps an
+outbound TLS link to the eufy cloud (`aiot-light-api-*.eufylife.com`) and takes
+commands over a cloud MQTT link.
+
+So Wi-Fi is used, but the light has no local Wi-Fi API:
+
+- It does not listen on a local port.
+- It does not answer on the local network.
+- Every command goes light to cloud, and app to cloud.
+
+The Eufy Life app does not talk to the light over your network. It talks to the same
+cloud. This integration copies that cloud link, so control works from anywhere, but
+it needs an internet connection and the eufy cloud.
+
+## Install
+
+1. Copy `custom_components/eufy_e22` to the `custom_components` folder of Home
+   Assistant, or add `https://github.com/n-grounds/eufy-e22-ha-integration` to HACS
+   as a custom repository of type Integration.
+2. Restart Home Assistant.
+3. Go to **Settings → Devices & services → Add integration → eufy Life Lights**.
+4. Choose **eufy account (cloud)** and enter the email, password and country of the
+   Eufy Life app.
+
+Home Assistant then lists the lights of the account. One entry controls all lights of
+one account.
+
+If the cloud login does not work, set up the light with **Bluetooth (local)** instead.
+That path needs the Bluetooth address and the serial number of the light.
+
+## What you can control
+
+| Feature | Cloud | Bluetooth |
+| --- | --- | --- |
+| On and off | yes | yes |
+| Brightness | yes | yes |
+| RGB colour | yes | yes |
+| Warm and cool white | through RGB | yes, separate channels |
+| Effects of the eufy catalogue | yes | no |
+
+The light reports on/off, brightness and the running effect. It does not report its
+colour, so Home Assistant shows the colour that was last sent.
+
+## Good to know
+
+- The integration logs in again by itself when the token expires. It stores the
+  password for that.
+- The effect list comes from the eufy catalogue of your account. Effects that cannot
+  be written are hidden.
+- A cloud account can be shared with other eufy users. The integration sends commands
+  for the owner of the light.
+- This integration is not official and not endorsed by Anker or eufy.
+
+## Files
+
+- `custom_components/eufy_e22/cloud.py` — cloud login, encrypted API, MQTT link,
+  frames and payloads.
+- `custom_components/eufy_e22/protocol.py` — Bluetooth frame format.
+- `custom_components/eufy_e22/client.py` — Bluetooth link.
+- `tools/protocol_check.py` — self-test of both frames. Run
+  `python tools/protocol_check.py`. It needs `bleak`, `cryptography` and `paho-mqtt`.

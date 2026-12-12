@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "eufy Life lights",
+        "description": "Choose how Home Assistant reaches the light. The cloud login is the same path as the Eufy Life app.",
+        "menu_options": {
+          "cloud": "eufy account (cloud)",
+          "bluetooth": "Bluetooth (local)"
+        }
+      },
+      "cloud": {
+        "title": "eufy account",
+        "description": "Enter the eufy Life account of the app. Home Assistant reads the lights of the account and controls them through the eufy cloud.",
+        "data": {
+          "email": "Email",
+          "password": "Password",
+          "country": "Country code"
+        },
+        "data_description": {
+          "email": "The email of your eufy Life account.",
+          "password": "The password of your eufy Life account. Home Assistant stores it to log in again when the token expires.",
+          "country": "Two letter country code of the account, for example US, GB or DE."
+        }
+      },
+      "bluetooth": {
+        "title": "Bluetooth light",
+        "description": "Enter the Bluetooth address and serial number of the light. You can also enter the account user id of the eufy Life app; leave it empty to control the light without an account.",
+        "data": {
+          "address": "Bluetooth address",
+          "serial": "Serial number",
+          "user_id": "Account user id (optional)"
+        },
+        "data_description": {
+          "address": "The Bluetooth MAC address of the light, for example AA:BB:CC:DD:EE:FF.",
+          "serial": "The 16 character serial number of the light, for example T8L02xxxxxxxxxxx. The Bluetooth name starts with the same model prefix.",
+          "user_id": "Needed only if you control the light with the eufy Life app and its account. The first 16 characters are used as the initial key."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach the eufy cloud. Check your internet connection and try again.",
+      "invalid_auth": "The eufy account refused the email or the password.",
+      "no_lights": "The account has no eufy light that this integration can use.",
+      "invalid_serial": "The serial number must be 16 characters.",
+      "invalid_user_id": "The account user id must be at least 16 characters.",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "This light or account is already set up."
+    }
+  }
+}

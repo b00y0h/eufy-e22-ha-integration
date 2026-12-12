@@ -1,0 +1,1294 @@
+"""Cloud control of eufy Life lights, as the Eufy Life app does it.
+
+The light keeps an outbound TLS link to the eufy cloud. The app sends commands to
+that link over MQTT. This module does the same:
+
+1. Log in with the eufy account (email and password).
+2. Exchange an ECDH key with the light service and encrypt the API calls.
+3. List the lights of the account and read the effect catalogue.
+4. Connect to the MQTT broker with the client certificate of the account.
+5. Publish commands and read the state reports of the light.
+
+The frame format and the payload tags come from the eufy Life app and from two
+public projects that tested it on real lights:
+`m4ary/eufylife-api-hacs` and `mega-yfue/eufy-sdk`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import platform
+import secrets
+import ssl
+import tempfile
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+import paho.mqtt.client as mqtt
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from .const import (
+    AUTH_API_BASE_URL,
+    CLIENT_ID,
+    CLIENT_SECRET,
+    LIGHT_API_BASE_URL,
+    MODEL_E22,
+    USER_AGENT_VERSION,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# Key that the app ships to encrypt the ECDH key exchange.
+LIGHT_PRESET_KEY = "444b380e56f3ffad8aeb4c76494c15f9"
+
+# Command ids of the light family. The low byte is the frame subtype.
+CMD_GET_STATE = 0x0200
+CMD_SET_POWER = 0x0201
+CMD_REPORT_STATE = 0x0204
+CMD_SET_COLOR = 0x0206
+CMD_SET_EFFECT = 0x020D
+CMD_STATE_REPLY = 0x0A00
+
+# The app sends command id 17; the device answers with command id 16.
+MQTT_CMD_OUT = 17
+MQTT_CMD_IN = 16
+
+# Tag of the state request: ask for all fields (the app default).
+STATE_REQUEST_ALL = 0x1FFF
+
+# Field runs, as the app writes them.
+TAG_IS_ON = 0xA3
+TAG_LEVEL = 0xA4
+
+# Reported state tags. Read tags and write tags are different maps.
+STATE_POWER = 0xA1
+STATE_BRIGHTNESS = 0xA2
+STATE_SEGMENTS = 0xA3
+STATE_EFFECT = 0xA4
+STATE_GRADIENT = 0xA5
+STATE_CLOUD_EFFECT = 0xA6
+
+# The plain colour id the app uses when the colour is not in the cloud catalogue.
+LOCAL_COLOR_ID = 20006
+MAX_SEGMENTS = 254
+
+# The light rejects frames with a wrong checksum. A wrong checksum on an inbound
+# frame means the message is not for us.
+MAGIC = b"\xff\x09"
+HEADER_LEN = 9
+
+STATE_TIMEOUT = 5.0
+EFFECT_BRIGHTNESS_DELAY = 0.2
+
+
+class EufyLifeAuthError(Exception):
+    """The eufy account rejected the credentials."""
+
+
+class EufyLifeCloudError(Exception):
+    """The cloud returned data that this integration cannot use."""
+
+
+class EufyLifeConnectionError(EufyLifeCloudError):
+    """The MQTT link is not up."""
+
+
+class EufyLifeNoLightsError(EufyLifeCloudError):
+    """The account has no light that this integration can use."""
+
+
+# --------------------------------------------------------------------- helpers
+
+
+def _nonce() -> str:
+    """Make a random nonce, as the app does."""
+    return hashlib.md5(secrets.token_hex(16).encode()).hexdigest()
+
+
+def _signature(message: str, key: str) -> str:
+    """Sign a message with HMAC-SHA256."""
+    return hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def _aes_encrypt(value: str, key: bytes) -> str:
+    """Encrypt text with AES-CBC. The IV goes in front of the ciphertext."""
+    iv = secrets.token_bytes(16)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(value.encode()) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return base64.b64encode(
+        iv + encryptor.update(padded) + encryptor.finalize()
+    ).decode()
+
+
+def _aes_decrypt(value: str, key: bytes) -> str:
+    """Decrypt text that AES-CBC made with the IV in front."""
+    raw = base64.b64decode(value, validate=True)
+    if len(raw) < 32 or len(raw) % 16:
+        raise EufyLifeCloudError("Invalid encrypted length")
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(raw[:16])).decryptor()
+    padded = decryptor.update(raw[16:]) + decryptor.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return (unpadder.update(padded) + unpadder.finalize()).decode()
+
+
+def _xor(value: bytes | bytearray) -> int:
+    """Return the XOR of all bytes."""
+    result = 0
+    for byte in value:
+        result ^= byte
+    return result
+
+
+def tlv(tag: int, value: bytes) -> bytes:
+    """Build one tag, length, value block."""
+    if len(value) > 255:
+        raise EufyLifeCloudError(f"Field {tag:#02x} is too long")
+    return bytes((tag, len(value))) + value
+
+
+def parse_tlvs(payload: bytes) -> dict[int, bytes]:
+    """Split a payload into its tag, value pairs. A cut block is ignored."""
+    result: dict[int, bytes] = {}
+    offset = 0
+    while offset + 2 <= len(payload):
+        tag, length = payload[offset], payload[offset + 1]
+        offset += 2
+        if offset + length > len(payload):
+            break
+        result[tag] = payload[offset : offset + length]
+        offset += length
+    return result
+
+
+def build_frame(cmd: int, account_id: str, fields: list[tuple[int, bytes]]) -> bytes:
+    """Build one frame: magic, size, header, subtype, fields, checksum.
+
+    The first two fields are always the time and the account id.
+    """
+    payload = tlv(0xA1, int(time.time()).to_bytes(4, "little"))
+    payload += tlv(0xA2, account_id.encode())
+    for tag, value in fields:
+        payload += tlv(tag, value)
+
+    frame = bytearray(MAGIC + b"\x00\x00" + bytes((0x03, 0x00, 0x02, 0x02, cmd & 0xFF)))
+    frame += payload
+    frame[2:4] = (len(frame) + 1).to_bytes(2, "little")
+    frame.append(_xor(frame))
+    return bytes(frame)
+
+
+def parse_frame(frame: bytes) -> tuple[int, int | None, dict[int, bytes]]:
+    """Read a frame into command id, status (replies only) and fields.
+
+    Returns the status byte of a reply, or None for an unsolicited report.
+    Raises ValueError if the frame is not valid.
+    """
+    if len(frame) < HEADER_LEN + 1 or frame[:2] != MAGIC:
+        raise ValueError("Invalid frame header")
+    if int.from_bytes(frame[2:4], "little") != len(frame):
+        raise ValueError("Invalid frame length")
+    if frame[6] != 0x02:
+        raise ValueError("Invalid frame protocol")
+    if _xor(frame[:-1]) != frame[-1]:
+        raise ValueError("Invalid frame checksum")
+
+    cmd = int.from_bytes(frame[7:9], "big")
+    is_reply = cmd >> 8 == 0x0A
+    if is_reply:
+        if len(frame) < HEADER_LEN + 2:
+            raise ValueError("Empty frame")
+        status = frame[HEADER_LEN]
+        body = frame[HEADER_LEN + 1 : -1]
+    else:
+        status = None
+        body = frame[HEADER_LEN:-1]
+    return cmd, status, parse_tlvs(body)
+
+
+# ------------------------------------------------------- colour and effect data
+
+# Colour calibration of the light engine, taken from the app by eufy-sdk.
+_RGBCW_CH = {
+    "R": (15.932, 0.7035, 0.294),
+    "G": (39.83, 0.1629, 0.7208),
+    "B": (2.2404, 0.1472, 0.0309),
+    "W": (66.28, 0.4681, 0.4182),
+    "C": (73.58, 0.3166, 0.3397),
+}
+_RGBCW_X = {
+    key: ((x * y) / yy, y, ((1 - x - yy) * y) / yy)
+    for key, (y, x, yy) in _RGBCW_CH.items()
+}
+_GAMMA = 2.2
+_SATURATION = 1.65
+
+
+def _mul3(matrix: list[list[float]], vector: list[float]) -> list[float]:
+    return [
+        sum(matrix[row][col] * vector[col] for col in range(3)) for row in range(3)
+    ]
+
+
+def _inv3(m: list[list[float]]) -> list[list[float]]:
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+    big_a = e * i - f * h
+    big_b = -(d * i - f * g)
+    big_c = d * h - e * g
+    det = a * big_a + b * big_b + c * big_c
+    return [
+        [big_a / det, -(b * i - c * h) / det, (b * f - c * e) / det],
+        [big_b / det, (a * i - c * g) / det, -(a * f - c * d) / det],
+        [big_c / det, -(a * h - b * g) / det, (a * e - b * d) / det],
+    ]
+
+
+_M_RGB = [
+    [_RGBCW_X["R"][0], _RGBCW_X["G"][0], _RGBCW_X["B"][0]],
+    [_RGBCW_X["R"][1], _RGBCW_X["G"][1], _RGBCW_X["B"][1]],
+    [_RGBCW_X["R"][2], _RGBCW_X["G"][2], _RGBCW_X["B"][2]],
+]
+_M_RGB_INV = _inv3(_M_RGB)
+
+
+def _decode_channel(byte: int) -> float:
+    return (byte / 255) ** _GAMMA
+
+
+def _encode_channel(value: float) -> int:
+    return round(255 * max(0.0, min(1.0, value)) ** (1 / _GAMMA))
+
+
+def rgbcw_block(red: int, green: int, blue: int) -> bytes:
+    """Convert red, green and blue into the 5 channels of the light engine.
+
+    The engine mixes red, green, blue, warm white and cool white. This is the
+    same conversion the app uses. It is exact for pure colours and close for
+    mixed colours.
+    """
+    target = _mul3(_M_RGB, [_decode_channel(red), _decode_channel(green), _decode_channel(blue)])
+    warm_share = max(0.0, min(1.0, ((red - blue) / 255) * 2 + 0.42))
+
+    best = ([_decode_channel(red), _decode_channel(green), _decode_channel(blue)], 0.0, 0.0)
+    steps = 0
+    while steps * 0.005 <= 1.7:
+        amount = steps * 0.005
+        warm = amount * warm_share
+        cool = amount * (1 - warm_share)
+        if warm > 1.15 or cool > 1.15:
+            break
+        rest = [
+            target[0] - (warm * _RGBCW_X["W"][0] + cool * _RGBCW_X["C"][0]),
+            target[1] - (warm * _RGBCW_X["W"][1] + cool * _RGBCW_X["C"][1]),
+            target[2] - (warm * _RGBCW_X["W"][2] + cool * _RGBCW_X["C"][2]),
+        ]
+        rgb = _mul3(_M_RGB_INV, rest)
+        if min(rgb) < -1e-6:
+            break
+        best = (rgb, warm, cool)
+        steps += 1
+
+    rgb, warm, cool = best
+    peak = max(max(rgb), 1e-9)
+    boosted = [peak * (max(0.0, value) / peak) ** _SATURATION for value in rgb]
+    return bytes(
+        (
+            _encode_channel(boosted[0]),
+            _encode_channel(boosted[1]),
+            _encode_channel(boosted[2]),
+            _encode_channel(warm),
+            _encode_channel(cool),
+        )
+    )
+
+
+def color_fields(rgb: tuple[int, int, int], segments: int) -> list[tuple[int, bytes]]:
+    """Build the fields of a plain colour command for all segments."""
+    red, green, blue = rgb
+    for value in (red, green, blue):
+        if not isinstance(value, int) or not 0 <= value <= 255:
+            raise EufyLifeCloudError("Colour values must be between 0 and 255")
+    if not 1 <= segments <= MAX_SEGMENTS:
+        raise EufyLifeCloudError(f"Segment count must be between 1 and {MAX_SEGMENTS}")
+
+    block = rgbcw_block(red, green, blue)
+    positions = bytes((segments, *range(segments)))
+    return [
+        (0xA3, LOCAL_COLOR_ID.to_bytes(2, "little")),
+        (0xA4, (0).to_bytes(2, "little")),
+        (0xA5, bytes((5,))),
+        (0xA6, b"\x01" + block),
+        (0xA7, positions),
+        (0xA8, bytes((100,))),
+        (0xA9, bytes(5)),
+        (0xAA, bytes(1)),
+        (0xAB, (0).to_bytes(2, "little")),
+        (0xAC, (0xFFFFFFFF).to_bytes(4, "little")),
+        (0xAD, bytes(1)),
+        (0xAE, bytes(1)),
+        (0xAF, bytes(1)),
+        (0xB0, bytes(1)),
+    ]
+
+
+def _byte(value: Any) -> int:
+    """Read one byte of a catalogue field. A list is refused: its packing is unknown."""
+    if value is None:
+        return 0
+    if isinstance(value, (list, tuple)):
+        raise EufyLifeCloudError("A range value is in a single-byte field")
+    try:
+        return int(value) & 0xFF
+    except (TypeError, ValueError) as err:
+        raise EufyLifeCloudError(f"Cannot read {value!r} as a byte") from err
+
+
+def _range2(value: Any) -> list[int]:
+    """Read a two byte range. The catalogue writes it in the other order."""
+    if value is None:
+        return [0, 0]
+    if isinstance(value, (list, tuple)):
+        return [_byte(value[1]), _byte(value[0])]
+    return [_byte(value), 0]
+
+
+def _layer_header(layer: dict[str, Any]) -> list[int]:
+    return [
+        _byte(layer.get("layer_priority")),
+        _byte(layer.get("layer_speed")),
+        *_range2(layer.get("layer_range")),
+        _byte(layer.get("interval_type")),
+        _byte(layer.get("interval_value")),
+        _byte(layer.get("light_effect_post_cycle_status")),
+        _byte(layer.get("layer_execution_parameter")),
+    ]
+
+
+def _layer_trailer(layer: dict[str, Any]) -> list[int] | None:
+    kind = layer.get("current_layer_type")
+    parameter = layer.get("execution_parameter")
+    if parameter is None:
+        parameter = layer.get("is_lights_move_with_people")
+    moves = _byte(parameter)
+    if kind == 0:
+        return [
+            _byte(layer.get("color_pick_mode")),
+            _byte(layer.get("gradient_value")),
+            _byte(layer.get("flow_direction")),
+            _byte(layer.get("direction_change_mode")),
+            _byte(layer.get("length_range")),
+            _byte(layer.get("color_fill_mode")),
+            _byte(layer.get("insert_block_mode")),
+            *_range2(layer.get("insert_block_range")),
+            _byte(layer.get("insert_black_block_mode")),
+            *_range2(layer.get("insert_black_block_range")),
+            _byte(layer.get("brightness_variation_type")),
+            *_range2(layer.get("brightness_range")),
+            _byte(layer.get("light_effect_cycle_method")),
+            moves,
+        ]
+    if kind == 1:
+        return [
+            _byte(layer.get("brightness_value")),
+            _byte(layer.get("display_mode")),
+            _byte(layer.get("color_quantity_range")),
+            _byte(layer.get("transition_mode")),
+            _byte(layer.get("unit_transition_duration")),
+            _byte(layer.get("color_switch_mode")),
+            _byte(layer.get("switch_count")),
+            _byte(layer.get("color_pick_sequence")),
+            0,
+            _byte(layer.get("execution_parameter")),
+        ]
+    if kind == 2:
+        return [
+            _byte(layer.get("brightness_variation_type")),
+            *_range2(layer.get("brightness_range")),
+            _byte(layer.get("blink_cycle_count")),
+            _byte(layer.get("blink_position_mode")),
+            *_range2(layer.get("blink_interval")),
+            _byte(layer.get("blink_quantity")),
+            _byte(layer.get("blink_asynchrony")),
+            _byte(layer.get("blink_color_switch_mode")),
+            _byte(layer.get("light_effect_cycle_method")),
+            moves,
+        ]
+    return None
+
+
+def _parse_color_list(value: Any) -> list[tuple[int, int, int]]:
+    """Read the colour list of a layer, for example 'ff0000|00ff00'."""
+    if not isinstance(value, str):
+        return []
+    colors: list[tuple[int, int, int]] = []
+    for item in value.split("|"):
+        item = item.strip()
+        if len(item) != 6:
+            return []
+        try:
+            colors.append((int(item[0:2], 16), int(item[2:4], 16), int(item[4:6], 16)))
+        except ValueError:
+            return []
+    return colors
+
+
+def _layer_blob(layer: dict[str, Any]) -> bytes:
+    colors = _parse_color_list(layer.get("colors"))
+    trailer = _layer_trailer(layer)
+    if not colors or trailer is None:
+        raise EufyLifeCloudError("The effect layer cannot be written")
+    blob = bytearray(_layer_header(layer))
+    blob += bytes((0x00, _byte(layer.get("current_layer_type")) & 0xFF, len(colors)))
+    for color in colors:
+        blob += rgbcw_block(*color)
+    blob += bytes(trailer)
+    return bytes(blob)
+
+
+@dataclass
+class EufyEffect:
+    """One effect of the eufy catalogue."""
+
+    light_id: int
+    name: str
+    layers: list[dict[str, Any]] = field(default_factory=list)
+    speed: int = 1
+    execution_mode: int = 0
+    brightness: int | None = None
+    buildable: bool = False
+
+
+def effect_fields(effect: EufyEffect) -> list[tuple[int, bytes]]:
+    """Build the fields of an effect command."""
+    if not effect.buildable or not effect.layers:
+        raise EufyLifeCloudError(f"The effect {effect.name} cannot be written")
+    fields = [
+        (0xA3, (effect.light_id & 0xFFFFFFFF).to_bytes(4, "little")),
+        (0xA4, bytes((effect.speed & 0xFF,))),
+        (0xA5, bytes((len(effect.layers) & 0xFF,))),
+        (0xA6, bytes((effect.execution_mode & 0xFF,))),
+        (0xA8, bytes(1)),
+    ]
+    for index, layer in enumerate(effect.layers):
+        fields.append((0xA9 + index, _layer_blob(layer)))
+    return fields
+
+
+def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
+    """Read one effect from the catalogue. Return None if it is not complete."""
+    try:
+        light_id = int(preset["light_id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    name = preset.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+
+    params: dict[str, Any] = {}
+    raw = preset.get("params")
+    if isinstance(raw, str) and raw:
+        try:
+            loaded = json.loads(raw)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            params = loaded
+    elif isinstance(raw, dict):
+        params = raw
+
+    layers = params.get("layer")
+    effect = EufyEffect(
+        light_id=light_id,
+        name=name,
+        layers=layers if isinstance(layers, list) else [],
+        speed=_byte(params.get("light_effect_speed")) or 1,
+        execution_mode=_byte(params.get("layer_execution_mode")),
+    )
+    brightness = preset.get("brightness")
+    if isinstance(brightness, int) and 0 <= brightness <= 100:
+        effect.brightness = brightness
+
+    if effect.layers:
+        try:
+            for layer in effect.layers:
+                if not isinstance(layer, dict):
+                    raise EufyLifeCloudError("Bad layer")
+                _layer_header(layer)
+                if _layer_trailer(layer) is None:
+                    raise EufyLifeCloudError("Unknown layer type")
+                if not _parse_color_list(layer.get("colors")):
+                    raise EufyLifeCloudError("Bad colours")
+        except EufyLifeCloudError:
+            return None
+        effect.buildable = True
+    return effect
+
+
+def parse_effects(data: Any) -> dict[str, EufyEffect]:
+    """Read the effect catalogue into a map of name to effect."""
+    effects: dict[str, EufyEffect] = {}
+    if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+        return effects
+    for category in data["list"]:
+        if not isinstance(category, dict):
+            continue
+        for scene in category.get("scene_info") or []:
+            if not isinstance(scene, dict):
+                continue
+            for preset in scene.get("light") or []:
+                if not isinstance(preset, dict):
+                    continue
+                effect = _effect_from_preset(preset)
+                if effect is not None:
+                    effects[effect.name] = effect
+    return effects
+
+
+# ------------------------------------------------------------------------ data
+
+
+@dataclass
+class EufyLightDevice:
+    """One light of the account."""
+
+    serial: str
+    name: str
+    model: str
+    account_id: str
+    is_on: bool | None = None
+    brightness: int | None = None
+    segments: int | None = None
+    effect_id: int | None = None
+    cloud_effect_id: int | None = None
+    effect: str | None = None
+    rgb: tuple[int, int, int] | None = None
+    online: bool | None = None
+    effects: dict[str, EufyEffect] = field(default_factory=dict)
+
+    @property
+    def supports_color(self) -> bool:
+        """Return True if the model can take a colour command."""
+        return self.model.upper().startswith(MODEL_E22)
+
+
+# ---------------------------------------------------------------------- crypto
+
+
+class LightCrypto:
+    """Key exchange and body encryption of the light service."""
+
+    def __init__(self) -> None:
+        self._private_key = ec.generate_private_key(ec.SECP256R1())
+        numbers = self._private_key.public_key().public_numbers()
+        self._public_key = f"04{numbers.x:064X}{numbers.y:064X}"
+        material = f"{LIGHT_PRESET_KEY}ident_salt{int(time.time() * 1000)}{_nonce()}"
+        self.key_ident = hashlib.md5(material.encode()).hexdigest()
+        self._key: bytes | None = None
+        self._security_key: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        """Return True if a key is in place."""
+        return self._key is not None and self._security_key is not None
+
+    async def async_exchange(
+        self, session: aiohttp.ClientSession, base_url: str
+    ) -> None:
+        """Exchange public keys with the light service."""
+        preset = bytes.fromhex(LIGHT_PRESET_KEY)
+        encrypted_key = _aes_encrypt(self._public_key, preset)
+        timestamp = str(int(time.time()))
+        nonce = _nonce()
+        headers = {
+            "App-name": "eufy_life",
+            "Content-Type": "application/json",
+            "X-Encryption-Info": "algo_ecdh",
+            "X-Request-Ts": timestamp,
+            "X-Request-Once": nonce,
+            "X-Key-Ident": self.key_ident,
+            "X-Signature": _signature(
+                f"{timestamp}+{nonce}+{encrypted_key}", LIGHT_PRESET_KEY
+            ),
+        }
+        async with session.post(
+            f"{base_url}/openapi/oauth/key/exchange",
+            headers=headers,
+            json={"client_public_key": encrypted_key},
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            response.raise_for_status()
+            result = await response.json(content_type=None)
+
+        if not isinstance(result, dict) or result.get("code") != 0:
+            raise EufyLifeCloudError("The key exchange was rejected")
+        data = result.get("data")
+        if not isinstance(data, dict):
+            raise EufyLifeCloudError("The key exchange sent no data")
+        server_key = data.get("server_public_key")
+        server_sign = data.get("signature")
+        if not isinstance(server_key, str) or not isinstance(server_sign, str):
+            raise EufyLifeCloudError("The key exchange is not complete")
+        expected = _signature(f"{timestamp}+{nonce}+{server_key}", LIGHT_PRESET_KEY)
+        if not hmac.compare_digest(server_sign.lower(), expected):
+            raise EufyLifeCloudError("The server key has a bad signature")
+
+        public_key = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), bytes.fromhex(_aes_decrypt(server_key, preset))
+        )
+        shared = self._private_key.exchange(ec.ECDH(), public_key)[:16]
+        self._key = shared
+        self._security_key = shared.hex()
+
+    def encrypt(self, value: str) -> tuple[str, str, str, dict[str, str]]:
+        """Encrypt a request body and make its headers."""
+        if self._key is None or self._security_key is None:
+            raise EufyLifeCloudError("No key. Exchange keys first.")
+        timestamp = str(int(time.time()))
+        nonce = _nonce()
+        encrypted = _aes_encrypt(value, self._key)
+        return (
+            encrypted,
+            timestamp,
+            nonce,
+            {
+                "X-Replay-Info": "replay",
+                "X-Request-Ts": timestamp,
+                "X-Request-Once": nonce,
+                "X-Encryption-Info": "algo_ecdh",
+                "X-Key-Ident": self.key_ident,
+                "X-Signature": _signature(
+                    f"{timestamp}+{nonce}+{encrypted}", self._security_key
+                ),
+            },
+        )
+
+    def decrypt(self, value: str, timestamp: str, nonce: str) -> str:
+        """Check and decrypt a response body."""
+        if self._key is None or self._security_key is None:
+            raise EufyLifeCloudError("No key. Exchange keys first.")
+        response = json.loads(value)
+        if not isinstance(response, dict) or response.get("code") != 0:
+            raise EufyLifeCloudError("The light service returned an error")
+        encrypted = response.get("data")
+        signature = response.get("signature")
+        if not isinstance(encrypted, str):
+            raise EufyLifeCloudError("The response has no data")
+        if not isinstance(signature, str) or not signature:
+            raise EufyLifeCloudError("The response has no signature")
+        expected = _signature(f"{timestamp}+{nonce}+{encrypted}", self._security_key)
+        if not hmac.compare_digest(signature.lower(), expected):
+            raise EufyLifeCloudError("The response has a bad signature")
+        return _aes_decrypt(encrypted, self._key)
+
+
+# ----------------------------------------------------------------------- login
+
+
+async def async_login(
+    session: aiohttp.ClientSession,
+    email: str,
+    password: str,
+    country: str,
+) -> dict[str, Any]:
+    """Log in to the eufy Life account and return its tokens."""
+    headers = {
+        "Accept": "*/*",
+        "User-Agent": f"EufyLife-Android-{USER_AGENT_VERSION}",
+        "Category": "Health",
+        "Language": "en",
+        "Timezone": "UTC",
+        "Country": country.upper(),
+        "Content-Type": "application/json",
+    }
+    body = {
+        "client_id": CLIENT_ID,
+        "client_Secret": CLIENT_SECRET,
+        "email": email,
+        "password": password,
+        "ab": country.lower(),
+        "un_subscribe_flag": True,
+    }
+    async with session.post(
+        f"{AUTH_API_BASE_URL}/user/v2/email/login/",
+        headers=headers,
+        json=body,
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as response:
+        if response.status in (400, 401, 403):
+            raise EufyLifeAuthError("The account rejected the email or the password")
+        response.raise_for_status()
+        data = await response.json(content_type=None)
+
+    if not isinstance(data, dict):
+        raise EufyLifeCloudError("The login answer is not valid")
+    if data.get("res_code") != 1:
+        raise EufyLifeAuthError(str(data.get("res_code", "invalid response")))
+
+    access_token = data.get("access_token")
+    user_id = data.get("user_id")
+    if not isinstance(access_token, str) or not isinstance(user_id, str):
+        raise EufyLifeCloudError("The login answer has no token")
+
+    expires_in = data.get("expires_in", 2592000)
+    try:
+        expires_at = time.time() + int(expires_in)
+    except (TypeError, ValueError):
+        expires_at = time.time() + 2592000
+    return {
+        "access_token": access_token,
+        "user_id": user_id,
+        "user_center_id": data.get("user_center_id") or "",
+        "user_center_token": data.get("user_center_token") or "",
+        "expires_at": expires_at,
+    }
+
+
+# ---------------------------------------------------------------------- client
+
+
+class EufyCloudClient:
+    """Control the lights of one eufy account through the cloud."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        email: str,
+        password: str,
+        country: str,
+        language: str,
+        timezone: str,
+        auth: dict[str, Any] | None = None,
+        openudid: str | None = None,
+    ) -> None:
+        """Set up the client. Call async_start to connect."""
+        self._session = session
+        self._email = email
+        self._password = password
+        self._country = country.upper()
+        self._language = language
+        self._timezone = timezone
+        self._auth = auth or {}
+        self.openudid = openudid or secrets.token_hex(8)
+        self._base_url = LIGHT_API_BASE_URL
+        self._crypto = LightCrypto()
+        self._loop = asyncio.get_running_loop()
+        self._mqtt: mqtt.Client | None = None
+        self._mqtt_files: tempfile.TemporaryDirectory[str] | None = None
+        self._listeners: dict[str, set[Callable[[], None]]] = defaultdict(set)
+        self._state_events: dict[str, asyncio.Event] = {}
+        self._messages = 0
+        self.devices: dict[str, EufyLightDevice] = {}
+
+    # ------------------------------------------------------------------ setup
+
+    @property
+    def connected(self) -> bool:
+        """Return True if the MQTT link is up."""
+        return bool(self._mqtt and self._mqtt.is_connected())
+
+    @property
+    def auth(self) -> dict[str, Any]:
+        """Return the tokens that the config entry must store."""
+        return dict(self._auth)
+
+    async def async_start(self) -> None:
+        """Log in, find the lights, and connect to the broker."""
+        await self._async_ensure_auth()
+        await self._async_estimate_domain()
+        await self._crypto.async_exchange(self._session, self._base_url)
+        await self._async_load_devices()
+        if not self.devices:
+            raise EufyLifeNoLightsError("No eufy E22 light on this account")
+        for device in self.devices.values():
+            try:
+                device.effects = parse_effects(
+                    await self._async_post(
+                        "/app/light/lightmode/list",
+                        {"sns": [device.serial], "light_type": None, "scene_id": None},
+                    )
+                )
+            except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError):
+                _LOGGER.debug("No effect catalogue for %s", device.serial)
+        await self._async_start_mqtt()
+
+    async def _async_ensure_auth(self) -> None:
+        """Log in now, or use the stored token until it is close to expiry."""
+        expires_at = self._auth.get("expires_at")
+        if (
+            isinstance(expires_at, (int, float))
+            and expires_at - time.time() > 300
+            and self._auth.get("user_center_token")
+        ):
+            return
+        self._auth = await async_login(
+            self._session, self._email, self._password, self._country
+        )
+
+    async def _async_estimate_domain(self) -> None:
+        """Ask the service which region server serves this account."""
+        async with self._session.post(
+            f"{LIGHT_API_BASE_URL}/passport/estimate_domain",
+            headers={"App-Name": "eufy_life"},
+            json={"ab": self._country, "mode": 1},
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            response.raise_for_status()
+            result = await response.json(content_type=None)
+        data = result.get("data") if isinstance(result, dict) else None
+        domain = data.get("domain") if isinstance(data, dict) else None
+        if not isinstance(domain, str) or not domain.endswith(".eufylife.com"):
+            return
+        if "/" in domain or ":" in domain:
+            return
+        self._base_url = f"https://{domain}"
+
+    async def _async_load_devices(self) -> None:
+        """Read the light list of the account."""
+        data = await self._async_post("/app/devicerelation/get_device_list", {})
+        relations = data.get("devices") if isinstance(data, dict) else None
+        for relation in relations or []:
+            if not isinstance(relation, dict):
+                continue
+            raw = relation.get("device", relation)
+            if not isinstance(raw, dict):
+                continue
+            model = str(raw.get("device_model") or "")
+            if not model.upper().startswith("T8L"):
+                continue
+            serial = raw.get("device_sn")
+            if not isinstance(serial, str) or not serial:
+                continue
+
+            account_id = self._auth.get("user_id", "")
+            member = raw.get("member")
+            if isinstance(member, dict) and member.get("member_type") != 2:
+                owner = member.get("admin_user_id")
+                if isinstance(owner, str) and owner:
+                    account_id = owner
+
+            self.devices[serial] = EufyLightDevice(
+                serial=serial,
+                name=str(raw.get("device_name") or "eufy light"),
+                model=model,
+                account_id=account_id,
+            )
+
+    async def _async_post(self, path: str, body: dict[str, Any]) -> Any:
+        """Post one encrypted request to the light service."""
+        raw_body = json.dumps(body, separators=(",", ":"))
+        encrypted, request_time, request_nonce, crypto_headers = self._crypto.encrypt(
+            raw_body
+        )
+        headers = {
+            "X-Request_Ts": str(int(time.time())),
+            "X-Request_Once": self.openudid,
+            "Unique-Sign": self.openudid,
+            "Gtoken": hashlib.md5(
+                str(self._auth.get("user_center_id", "")).encode()
+            ).hexdigest(),
+            "X-Auth-Token": str(self._auth.get("access_token", "")),
+            "X-Custom": '{"light_effect":"new"}',
+            "App-Name": "eufy_life",
+            "Model-Type": "PHONE",
+            "Openudid": self.openudid,
+            "Content-Type": "application/json",
+            "Timezone": self._timezone,
+            "Os-Type": "android",
+            "Os-Version": platform.release(),
+            "Phone-Model": platform.machine(),
+            "App-Version": USER_AGENT_VERSION,
+            "Country": self._country,
+            "Language": self._language,
+            "ab_code": self._country,
+            "Encrypt-Algorithm": "algorithm_ecdh",
+            **crypto_headers,
+        }
+        async with self._session.post(
+            f"{self._base_url}{path}",
+            headers=headers,
+            data=encrypted,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            response.raise_for_status()
+            text = await response.text()
+            algorithm = response.headers.get("encrypt-algorithm")
+
+        if algorithm == "algorithm_ecdh":
+            text = self._crypto.decrypt(text, request_time, request_nonce)
+        result = json.loads(text)
+        if not isinstance(result, dict) or result.get("code") != 0:
+            code = result.get("code") if isinstance(result, dict) else "invalid"
+            raise EufyLifeCloudError(f"{path} failed with code {code}")
+        return result.get("data")
+
+    # -------------------------------------------------------------------- MQTT
+
+    async def _async_start_mqtt(self) -> None:
+        """Get the account certificate and open the MQTT link."""
+        info = await self._async_post("/app/devicemanage/get_user_mqtt_info", {})
+        if not isinstance(info, dict):
+            raise EufyLifeCloudError("The broker data is missing")
+        await asyncio.to_thread(self._start_mqtt, info)
+
+    def _start_mqtt(self, info: dict[str, Any]) -> None:
+        """Start the MQTT client in its own thread."""
+        endpoint = _required_string(info, "endpoint_addr")
+        certificate = _required_string(info, "certificate_pem")
+        private_key = _required_string(info, "private_key")
+
+        files = tempfile.TemporaryDirectory(prefix="eufy-e22-")
+        cert_path = Path(files.name, "client.pem")
+        key_path = Path(files.name, "client.key")
+        cert_path.write_text(certificate)
+        key_path.write_text(private_key)
+        os.chmod(key_path, 0o600)
+
+        context = ssl.create_default_context()
+        context.load_cert_chain(cert_path, key_path)
+
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"ios-eufy_mega-{self._auth.get('user_id', '')}-{self.openudid}",
+            clean_session=True,
+            protocol=mqtt.MQTTv311,
+        )
+        client.tls_set_context(context)
+        client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        client.on_message = self._on_message
+        client.reconnect_delay_set(min_delay=1, max_delay=60)
+        client.connect_async(endpoint, 8883, 60)
+
+        self._mqtt_files = files
+        self._mqtt = client
+        client.loop_start()
+
+    def _on_connect(
+        self,
+        client: mqtt.Client,
+        _userdata: Any,
+        _flags: mqtt.ConnectFlags,
+        reason_code: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        """Subscribe to the topics of each light."""
+        if reason_code != 0:
+            _LOGGER.error("The eufy broker refused the link: %s", reason_code)
+            return
+        for device in self.devices.values():
+            base = f"eufy_life/{device.model}/{device.serial}"
+            for topic in (
+                f"cmd/{base}/app/res",
+                f"cmd/{base}/res",
+                f"synq/{base}/state_info",
+                f"cmd/{base}/app/ota/res",
+            ):
+                client.subscribe(topic, qos=1)
+            self._loop.call_soon_threadsafe(self.request_state, device.serial)
+        self._loop.call_soon_threadsafe(self._notify)
+
+    def _on_disconnect(
+        self,
+        _client: mqtt.Client,
+        _userdata: Any,
+        _flags: mqtt.DisconnectFlags,
+        reason_code: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        """Report the link as down."""
+        if reason_code != 0:
+            _LOGGER.warning("The eufy broker link dropped: %s", reason_code)
+        self._loop.call_soon_threadsafe(self._notify)
+
+    def _on_message(
+        self, _client: mqtt.Client, _userdata: Any, message: mqtt.MQTTMessage
+    ) -> None:
+        """Pass the message to the event loop."""
+        self._loop.call_soon_threadsafe(self._handle_message, message.topic, message.payload)
+
+    def _handle_message(self, topic: str, payload: bytes) -> None:
+        """Read one broker message."""
+        try:
+            parts = topic.split("/")
+            if len(parts) < 5:
+                return
+            serial = parts[3]
+            device = self.devices.get(serial)
+            if device is None:
+                return
+
+            outer = json.loads(payload.decode())
+            inner = outer.get("payload") if isinstance(outer, dict) else None
+            if isinstance(inner, str):
+                inner = json.loads(inner)
+            if not isinstance(inner, dict):
+                return
+
+            if topic.endswith("/state_info"):
+                status = inner.get("status")
+                if isinstance(status, bool):
+                    device.online = status
+                    self._notify(serial)
+                return
+
+            frame = _unwrap_frame(inner.get("data"))
+            if frame is None:
+                return
+            cmd, _status, fields = parse_frame(frame)
+            self._apply_state(serial, cmd, fields)
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError):
+            _LOGGER.debug("Ignored a message on %s", topic)
+        except Exception:  # noqa: BLE001 - the broker is outside our control
+            _LOGGER.exception("Bad message on %s", topic)
+
+    def _apply_state(self, serial: str, cmd: int, fields: dict[int, bytes]) -> None:
+        """Store the state that the light reported."""
+        device = self.devices[serial]
+        if cmd not in (CMD_REPORT_STATE, CMD_STATE_REPLY):
+            return
+
+        def number(tag: int) -> int | None:
+            raw = fields.get(tag)
+            if raw is None or not 1 <= len(raw) <= 4:
+                return None
+            return int.from_bytes(raw, "little")
+
+        power = number(STATE_POWER)
+        if power is not None:
+            device.is_on = power == 1
+            self._messages += 1
+        brightness = number(STATE_BRIGHTNESS)
+        if brightness is not None and 0 <= brightness <= 100:
+            device.brightness = brightness
+            self._messages += 1
+        segments = number(STATE_SEGMENTS)
+        if segments is not None and 1 <= segments <= MAX_SEGMENTS:
+            device.segments = segments
+        effect_id = number(STATE_EFFECT)
+        if effect_id is not None:
+            if effect_id != device.effect_id:
+                device.rgb = None
+                device.effect = None
+            device.effect_id = effect_id
+        cloud_effect = number(STATE_CLOUD_EFFECT)
+        if cloud_effect is not None:
+            device.cloud_effect_id = cloud_effect
+            if cloud_effect:
+                for effect in device.effects.values():
+                    if effect.light_id == cloud_effect:
+                        device.effect = effect.name
+                        device.rgb = None
+                        break
+
+        event = self._state_events.get(serial)
+        if event is not None and device.is_on is not None:
+            event.set()
+        self._notify(serial)
+
+    # ------------------------------------------------------------------ sending
+
+    def _publish(self, device: EufyLightDevice, cmd: int, fields: list[tuple[int, bytes]]) -> None:
+        """Publish one command to the light."""
+        if not self.connected or self._mqtt is None:
+            raise EufyLifeConnectionError("The cloud link is down")
+        frame = build_frame(cmd, device.account_id, fields)
+        envelope = {
+            "head": {
+                "version": "1.0.0.1",
+                "client_id": f"ios-eufy_mega-{device.account_id}-{self.openudid}",
+                "sess_id": "0000",
+                "msg_seq": 1,
+                "seed": "",
+                "timestamp": int(time.time()),
+                "cmd_status": 1,
+                "cmd": MQTT_CMD_OUT,
+                "sign_code": 0,
+            },
+            "payload": json.dumps(
+                {
+                    "account_id": device.account_id,
+                    "device_sn": device.serial,
+                    "data": base64.b64encode(frame).decode(),
+                    "trans": "",
+                },
+                separators=(",", ":"),
+            ),
+        }
+        result = self._mqtt.publish(
+            f"cmd/eufy_life/{device.model}/{device.serial}/req",
+            json.dumps(envelope, separators=(",", ":")),
+            qos=1,
+        )
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise EufyLifeConnectionError(f"The broker refused the command: {result.rc}")
+
+    def request_state(self, serial: str) -> None:
+        """Ask the light for all of its state."""
+        device = self.devices.get(serial)
+        if device is None:
+            return
+        self._publish(
+            device,
+            CMD_GET_STATE,
+            [(0xA3, STATE_REQUEST_ALL.to_bytes(4, "little"))],
+        )
+
+    def set_power(self, serial: str, is_on: bool, level: int | None = None) -> None:
+        """Switch the light on or off, and set the brightness if given."""
+        device = self.devices[serial]
+        fields: list[tuple[int, bytes]] = [(TAG_IS_ON, bytes((int(is_on),)))]
+        if level is not None:
+            if not 0 <= level <= 100:
+                raise EufyLifeCloudError("Brightness must be between 0 and 100")
+            fields.append((TAG_LEVEL, bytes((level,))))
+        self._publish(device, CMD_SET_POWER, fields)
+        device.is_on = is_on
+        if level is not None:
+            device.brightness = level
+        self._notify(serial)
+
+    async def async_set_color(self, serial: str, rgb: tuple[int, int, int]) -> None:
+        """Set one colour on all segments of the light."""
+        device = self.devices[serial]
+        if not device.supports_color:
+            raise EufyLifeCloudError(f"{device.model} has no colour command")
+        segments = device.segments
+        if segments is None:
+            segments = await self._async_wait_for_segments(serial)
+        self._publish(device, CMD_SET_COLOR, color_fields(rgb, segments))
+        device.rgb = rgb
+        device.effect = None
+        self._notify(serial)
+
+    async def async_set_effect(self, serial: str, name: str) -> None:
+        """Apply one effect of the catalogue."""
+        device = self.devices[serial]
+        effect = device.effects.get(name)
+        if effect is None:
+            raise EufyLifeCloudError(f"Unknown effect: {name}")
+        self._publish(device, CMD_SET_EFFECT, effect_fields(effect))
+        if effect.brightness is not None:
+            await asyncio.sleep(EFFECT_BRIGHTNESS_DELAY)
+            self._publish(device, CMD_SET_POWER, [(TAG_LEVEL, bytes((effect.brightness,)))])
+            device.brightness = effect.brightness
+        device.effect = effect.name
+        device.rgb = None
+        device.cloud_effect_id = effect.light_id
+        self._notify(serial)
+
+    async def _async_wait_for_segments(self, serial: str) -> int:
+        """Wait for the light to report how many segments it has."""
+        device = self.devices[serial]
+        event = self._state_events.setdefault(serial, asyncio.Event())
+        event.clear()
+        self.request_state(serial)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=STATE_TIMEOUT)
+        except TimeoutError:
+            pass
+        if device.segments is None:
+            raise EufyLifeCloudError("The light did not report its segment count")
+        return device.segments
+
+    # ---------------------------------------------------------------- listeners
+
+    def add_listener(self, serial: str, listener: Callable[[], None]) -> None:
+        """Call a function when the state of a light changes."""
+        self._listeners[serial].add(listener)
+
+    def remove_listener(self, serial: str, listener: Callable[[], None]) -> None:
+        """Stop calling a function."""
+        self._listeners[serial].discard(listener)
+
+    def _notify(self, serial: str | None = None) -> None:
+        """Tell the listeners that a state changed."""
+        listeners = (
+            self._listeners.get(serial, ())
+            if serial is not None
+            else (item for group in self._listeners.values() for item in group)
+        )
+        for listener in tuple(listeners):
+            self._loop.call_soon_threadsafe(listener)
+
+    async def async_close(self) -> None:
+        """Close the broker link and remove the certificate files."""
+        client = self._mqtt
+        self._mqtt = None
+        if client is not None:
+            client.disconnect()
+            await asyncio.to_thread(client.loop_stop)
+        if self._mqtt_files is not None:
+            self._mqtt_files.cleanup()
+            self._mqtt_files = None
+
+
+# ------------------------------------------------------------------- unwrapping
+
+
+def _unwrap_frame(data: Any) -> bytes | None:
+    """Find a frame inside a broker payload.
+
+    The broker nests the frame: base64 of JSON whose `data` is the frame in hex.
+    Older firmware sends the frame as base64 only. Try all of them.
+    """
+    if isinstance(data, bytes):
+        if data.startswith(MAGIC):
+            return data
+        try:
+            return _unwrap_frame(data.decode())
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(data, str) or not data:
+        return None
+
+    if len(data) >= 20 and all(ch in "0123456789abcdefABCDEF" for ch in data[:20]):
+        try:
+            raw = bytes.fromhex(data)
+        except ValueError:
+            raw = b""
+        if raw.startswith(MAGIC):
+            return raw
+
+    if data.startswith("{"):
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and "data" in parsed:
+            return _unwrap_frame(parsed["data"])
+
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (ValueError, base64.binascii.Error):
+        return None
+    if raw.startswith(MAGIC):
+        return raw
+    if raw.lstrip().startswith(b"{"):
+        try:
+            return _unwrap_frame(raw.decode())
+        except UnicodeDecodeError:
+            return None
+    return None
+
+
+def _required_string(data: dict[str, Any], key: str) -> str:
+    """Read a text field that must be there."""
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise EufyLifeCloudError(f"The broker data has no {key}")
+    return value

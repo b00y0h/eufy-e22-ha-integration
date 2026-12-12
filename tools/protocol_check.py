@@ -1,0 +1,360 @@
+"""Self-test of the eufy light wire format. No hardware needed.
+
+Run from the repository root:
+
+    python tools/protocol_check.py
+
+It builds frames, encrypts them with the initial key and feeds them through
+the client, the same way the light would send them.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from custom_components.eufy_e22 import protocol as p  # noqa: E402
+from custom_components.eufy_e22.client import (  # noqa: E402
+    EufyLightClient,
+    kelvin_to_channels,
+    rgb_to_channels,
+)
+
+USER_ID = "0" * 40
+SERIAL = "T8L0200000000000"
+INITIAL_KEY = USER_ID[:16].encode()
+IV = SERIAL.encode()
+
+failures: list[str] = []
+
+
+def _raises(error: type[Exception], function, *args) -> bool:
+    """Return True if the call raises the given error."""
+    try:
+        function(*args)
+    except error:
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    """Record one check."""
+    if condition:
+        print(f"  ok   {name}")
+    else:
+        failures.append(f"{name} {detail}")
+        print(f"  FAIL {name} {detail}")
+
+
+print("1. framing and checksum")
+payload = p.power_payload(USER_ID, True)
+frame = p.build_frame(7, p.PACKET_TYPE_CONTROL, p.OP_STRIP | p.FLAG_ENCRYPTED, payload)
+check(
+    "length field is the total frame length",
+    int.from_bytes(frame[2:4], "little") == len(frame),
+)
+check("magic bytes", frame[:2] == b"\xff\x09")
+check("checksum", frame[-1] == p.xor_checksum(frame[:-1]))
+parsed = p.parse_frame(frame)
+check("sequence round trip", parsed.seq == 7)
+check("opcode is big endian", parsed.opcode == 0x4201, hex(parsed.opcode))
+check("payload round trip", parsed.payload == payload)
+
+print("2. payload shape")
+check("power on tail is a3 01 01", payload[-3:] == b"\xa3\x01\x01", payload[-3:].hex())
+check("envelope starts a1 04", payload[:2] == b"\xa1\x04")
+check("account tag is a2 28", payload[6:8] == b"\xa2\x28", payload[6:8].hex())
+check("envelope is 48 bytes before the tail", payload.index(b"\xa3\x01\x01") == 48)
+check("power off tail", p.power_payload(USER_ID, False)[-3:] == b"\xa3\x01\x00")
+check(
+    "brightness tail is a4 01 64",
+    p.brightness_payload(USER_ID, 100)[-3:] == b"\xa4\x01\x64",
+)
+check("brightness clamps above 100", p.brightness_payload(USER_ID, 250)[-1] == 100)
+
+print("3. colour frame")
+colour = p.color_payload(USER_ID, 255, 0, 0, 0, 0, 20)
+tags = p.parse_tlv(colour[48:])
+check("effect 20006 is little endian", tags[0xA3] == b"\x26\x4e", tags[0xA3].hex())
+check(
+    "one colour of five channels",
+    tags[0xA6] == b"\x01\xff\x00\x00\x00\x00",
+    tags[0xA6].hex(),
+)
+check("segment map lists 20 segments", tags[0xA7] == bytes([20]) + bytes(range(20)))
+check("solid colour mode b0 07", tags[0xB0] == b"\x07")
+check("speed is medium", tags[0xA5] == b"\x05")
+check("plaintext is 111 bytes", len(colour) == 111, str(len(colour)))
+check(
+    "encrypted frame stays under the 240 byte limit",
+    len(p.aes_encrypt(INITIAL_KEY, IV, colour)) <= 240,
+)
+white = p.color_payload(USER_ID, 0, 0, 0, 200, 55, 20)
+check(
+    "warm and cool white channels",
+    p.parse_tlv(white[48:])[0xA6] == b"\x01\x00\x00\x00\xc8\x37",
+)
+
+print("4. encryption")
+secret = b"the quick brown fox jumps over the lazy dog" * 2
+sealed = p.aes_encrypt(INITIAL_KEY, IV, secret)
+check("round trip", p.aes_decrypt(INITIAL_KEY, IV, sealed) == secret)
+check("key and iv are 16 bytes", len(INITIAL_KEY) == 16 and len(IV) == 16)
+check("pkcs7 padding", len(sealed) % 16 == 0 and len(sealed) > len(secret))
+
+print("5. handshake reply and session key")
+session_key = bytes(range(16))
+reply_plain = p.tlv(0xA1, session_key) + p.tlv(0xA3, b"\x00\x00")
+reply = p.build_frame(
+    3,
+    p.PACKET_TYPE_HANDSHAKE,
+    p.OP_KEY_REPLY | p.FLAG_ENCRYPTED,
+    p.aes_encrypt(INITIAL_KEY, IV, reply_plain),
+)
+parsed_reply = p.parse_frame(reply)
+check("reply opcode is 0x4822", parsed_reply.opcode == 0x4822, hex(parsed_reply.opcode))
+opcode = parsed_reply.opcode & p.OPCODE_MASK
+check("encrypted flag strips to 0x0822", opcode == p.OP_KEY_REPLY, hex(opcode))
+check(
+    "session key follows the a1 10 marker",
+    p.parse_session_key(p.aes_decrypt(INITIAL_KEY, IV, parsed_reply.payload))
+    == session_key,
+)
+
+print("6. client reads a pushed state report")
+client = EufyLightClient(None, "AA:BB:CC:DD:EE:FF", SERIAL, "")
+report_plain = (
+    p.tlv(0xA1, b"\x01")
+    + p.tlv(0xA2, b"\x42")
+    + p.tlv(0xA3, b"\x14")
+    + p.tlv(0xA4, (20006).to_bytes(4, "little"))
+    + p.tlv(0xA5, b"\x00")
+    + p.tlv(0xA6, (0).to_bytes(4, "little"))
+    + p.tlv(0xA7, b"\x02")
+)
+notification = p.build_frame(
+    9,
+    p.PACKET_TYPE_CONTROL,
+    p.OP_STATE_REPORT | p.FLAG_ENCRYPTED,
+    p.aes_encrypt(client._initial_key, IV, report_plain),
+)
+client._on_notify(None, bytearray(notification))
+check("power reported on", client.state.is_on)
+check("brightness 66", client.state.brightness == 66, str(client.state.brightness))
+check("20 segments", client.state.segments == 20)
+check("effect id 20006", client.state.effect == 20006)
+check("available", client.state.available)
+
+print("7. client reads a status reply")
+status_plain = b"\x00" + (
+    p.tlv(0xA1, b"\x00")
+    + p.tlv(0xA2, b"\x0a")
+    + p.tlv(0xA3, (20).to_bytes(2, "little"))
+    + p.tlv(0xA4, (45).to_bytes(2, "little"))
+    + p.tlv(0xA7, b"\x0f" + b"\x00" * 15)
+    + p.tlv(0xA9, b"\x01")
+)
+reply_frame = p.build_frame(
+    10,
+    p.PACKET_TYPE_CONTROL,
+    p.OP_STATUS_REPLY | p.FLAG_ENCRYPTED,
+    p.aes_encrypt(client._initial_key, IV, status_plain),
+)
+client._on_notify(None, bytearray(reply_frame))
+check("power reported off", not client.state.is_on)
+check("brightness 10", client.state.brightness == 10, str(client.state.brightness))
+check("segments from a 2 byte field", client.state.segments == 20)
+check("effect from a 2 byte field", client.state.effect == 45, str(client.state.effect))
+
+print("8. split frames")
+big = p.color_payload(USER_ID, 1, 2, 3, 4, 5, 20) + p.tlv(0xAF, bytes(200))
+cipher = p.aes_encrypt(client._initial_key, IV, big)
+fragments = p.fragment_payloads(cipher)
+check("split into more than one frame", len(fragments) > 1, str(len(fragments)))
+check(
+    "first header has number 1 and the total",
+    fragments[0][0] == ((1 << 4) | len(fragments)),
+    hex(fragments[0][0]),
+)
+check(
+    "last header has the last number and the total",
+    fragments[-1][0] == ((len(fragments) << 4) | len(fragments)),
+    hex(fragments[-1][0]),
+)
+check("ciphertext is preserved", b"".join(f[1:] for f in fragments) == cipher)
+
+reassembly = EufyLightClient(None, "AA:BB:CC:DD:EE:FF", SERIAL, "")
+for fragment in fragments:
+    wire = p.build_frame(
+        42,
+        p.PACKET_TYPE_CONTROL,
+        p.OP_COLOR | p.FLAG_ENCRYPTED | p.FLAG_FRAGMENT,
+        fragment,
+    )
+    reassembly._on_notify(None, bytearray(wire))
+check("no fragment buffer is left behind", reassembly._fragments == {})
+
+print("9. colour helpers")
+check("pure red keeps its value", rgb_to_channels(255, 0, 0) == (255, 0, 0, 0, 0))
+check("pink loses the floor channel", rgb_to_channels(255, 128, 128) == (127, 0, 0, 0, 0))
+check("grey goes to warm white", rgb_to_channels(200, 200, 200) == (0, 0, 0, 200, 0))
+check("2700 K is all warm", kelvin_to_channels(2700) == (0, 0, 0, 255, 0))
+check("6500 K is all cool", kelvin_to_channels(6500) == (0, 0, 0, 0, 255))
+
+print("10. cloud frame and payload")
+from custom_components.eufy_e22 import cloud as c  # noqa: E402
+
+
+def cloud_reply(status: int, fields: list[tuple[int, bytes]]) -> bytes:
+    """Build a reply frame, the way the light sends it."""
+    body = bytearray(b"\xff\x09\x00\x00\x03\x00\x02\x0a\x00" + bytes((status,)))
+    body += b"".join(c.tlv(tag, value) for tag, value in fields)
+    body[2:4] = (len(body) + 1).to_bytes(2, "little")
+    body.append(c._xor(body))
+    return bytes(body)
+
+
+request = c.build_frame(c.CMD_SET_POWER, "acct", [(c.TAG_IS_ON, b"\x01")])
+cmd, status, fields = c.parse_frame(request)
+check("command is big endian", cmd == 0x0201, hex(cmd))
+check("power field is a3 01 01", fields[0xA3] == b"\x01")
+check("account id is in a2", fields[0xA2] == b"acct")
+check("a request has no status byte", status is None)
+check("size field is the total frame", int.from_bytes(request[2:4], "little") == len(request))
+check("checksum", request[-1] == c._xor(request[:-1]))
+check(
+    "power off frame",
+    c.build_frame(c.CMD_SET_POWER, "a", [(c.TAG_IS_ON, b"\x00")])[-4:-1] == b"\xa3\x01\x00",
+)
+
+reply = cloud_reply(0, [(c.STATE_POWER, b"\x01"), (c.STATE_BRIGHTNESS, b"\x42")])
+cmd, status, fields = c.parse_frame(reply)
+check("reply command is 0x0a00", cmd == c.CMD_STATE_REPLY, hex(cmd))
+check("reply has a status byte", status == 0)
+check("reply power", fields[c.STATE_POWER] == b"\x01")
+check("reply brightness", fields[c.STATE_BRIGHTNESS] == b"\x42")
+
+print("11. cloud colour command")
+color = dict(c.color_fields((255, 0, 0), 20))
+check("colour id 20006", color[0xA3] == b"\x26\x4e")
+check("speed 5", color[0xA5] == b"\x05")
+check("one colour of five channels", len(color[0xA6]) == 6 and color[0xA6][0] == 1)
+check("segment map lists 20 segments", color[0xA7] == bytes([20]) + bytes(range(20)))
+check("no cloud id", color[0xAC] == b"\xff\xff\xff\xff")
+check("level 100", color[0xA8] == b"\x64")
+red = c.rgbcw_block(255, 0, 0)
+check("pure red keeps the red channel", red[0] >= 250, str(red))
+check("pure red has almost no white", red[3] < 10 and red[4] < 10, str(red))
+blue = c.rgbcw_block(0, 0, 255)
+check("pure blue keeps the blue channel", blue[2] >= 250, str(blue))
+check("a colour needs a segment count", _raises(c.EufyLifeCloudError, c.color_fields, (1, 2, 3), 0))
+
+print("12. cloud effect command")
+layer = {
+    "current_layer_type": 1,
+    "colors": "ff0000|00ff00",
+    "layer_priority": 1,
+    "layer_speed": 100,
+    "layer_range": [0, 100],
+    "interval_type": 1,
+    "interval_value": 1,
+    "layer_execution_parameter": 1,
+    "brightness_value": 100,
+    "display_mode": 1,
+    "color_quantity_range": 2,
+    "transition_mode": 2,
+    "execution_parameter": 0,
+}
+effect = c.EufyEffect(
+    light_id=10474, name="Test", layers=[layer], speed=50, execution_mode=0, brightness=80
+)
+effect.buildable = True
+fields = dict(c.effect_fields(effect))
+check("effect id is 4 bytes", fields[0xA3] == (10474).to_bytes(4, "little"))
+check("effect speed", fields[0xA4] == b"\x32")
+check("one layer", fields[0xA5] == b"\x01")
+check("layer blob is 31 bytes", len(fields[0xA9]) == 8 + 3 + 10 + 10, str(len(fields[0xA9])))
+check("layer starts with header 01 64 64 00", fields[0xA9][:4] == b"\x01\x64\x64\x00")
+check("layer type and colour count", fields[0xA9][8:11] == b"\x00\x01\x02")
+
+catalog = {
+    "list": [
+        {
+            "scene_info": [
+                {
+                    "light": [
+                        {
+                            "name": "Party",
+                            "light_id": 10589,
+                            "params": '{"light_effect_speed":28,"layer_execution_mode":0,"layer":['
+                            + __import__("json").dumps(layer)
+                            + "]}",
+                        },
+                        {"name": "Bad", "light_id": 1, "params": '{"layer":[{"current_layer_type":9}]}'},
+                    ]
+                }
+            ]
+        }
+    ]
+}
+effects = c.parse_effects(catalog)
+check("catalogue reads the good effect", "Party" in effects)
+check("the good effect can be written", effects["Party"].buildable)
+check("the bad effect is dropped", "Bad" not in effects)
+
+print("13. cloud broker payload")
+frame = c.build_frame(c.CMD_GET_STATE, "acct", [(0xA3, (0x1FFF).to_bytes(4, "little"))])
+nested = __import__("base64").b64encode(
+    __import__("json").dumps({"data": frame.hex()}).encode()
+).decode()
+check("frame is found in a nested payload", c._unwrap_frame(nested) == frame)
+check("a plain base64 frame is found", c._unwrap_frame(
+    __import__("base64").b64encode(frame).decode()
+) == frame)
+check("a stranger's payload is ignored", c._unwrap_frame("hello") is None)
+
+report_body = bytearray(b"\xff\x09\x00\x00\x03\x00\x02\x02\x04")
+report_body += c.tlv(c.STATE_POWER, b"\x01")
+report_body += c.tlv(c.STATE_BRIGHTNESS, b"\x42")
+report_body += c.tlv(c.STATE_SEGMENTS, b"\x14")
+report_body += c.tlv(c.STATE_EFFECT, (20006).to_bytes(4, "little"))
+report_body += c.tlv(c.STATE_CLOUD_EFFECT, (10589).to_bytes(4, "little"))
+report_body[2:4] = (len(report_body) + 1).to_bytes(2, "little")
+report_body.append(c._xor(report_body))
+cmd, status, fields = c.parse_frame(bytes(report_body))
+check("report command is 0x0204", cmd == c.CMD_REPORT_STATE, hex(cmd))
+check("a report has no status byte", status is None)
+
+import asyncio  # noqa: E402
+
+
+async def state_check() -> None:
+    client = c.EufyCloudClient(None, "e", "p", "US", "en", "UTC")
+    client.devices["sn"] = c.EufyLightDevice(
+        serial="sn", name="Light", model="T8L02", account_id="acct"
+    )
+    client.devices["sn"].effects = effects
+    client._apply_state("sn", cmd, fields)
+    device = client.devices["sn"]
+    check("power reported on", device.is_on is True)
+    check("brightness 66", device.brightness == 66, str(device.brightness))
+    check("20 segments", device.segments == 20)
+    check("effect id 20006", device.effect_id == 20006)
+    check("colour allowed on the E22", device.supports_color)
+    check("effect name from the catalogue", device.effect == "Party", str(device.effect))
+
+
+asyncio.run(state_check())
+
+print()
+if failures:
+    print(f"{len(failures)} FAILED")
+    for item in failures:
+        print(" -", item)
+    sys.exit(1)
+
+print("all protocol checks passed")
