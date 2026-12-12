@@ -2,6 +2,12 @@
 
 Control eufy Life LED lights, such as the E22 (model T8L02), from Home Assistant.
 
+> **Notice**
+>
+> This custom integration was generated with [Freebuff](https://freebuff.com). It is
+> provided as-is, with no warranty and no guarantee of functionality. Use it at your
+> own risk.
+
 The integration has two ways to reach a light:
 
 - **eufy account (cloud)** — the same path as the Eufy Life app. This gives on/off,
