@@ -47,6 +47,27 @@ one account.
 If the cloud login does not work, set up the light with **Bluetooth (local)** instead.
 That path needs the Bluetooth address and the serial number of the light.
 
+## If the integration does not show up
+
+In Home Assistant 2026.11 and later, the Marketplace replaces HACS.
+
+1. Go to **Settings → Marketplace → Add from link**.
+2. Enter `https://github.com/n-grounds/eufy-e22-ha-integration` and select **Add**.
+3. Open the repository in the list and select **Install**. Adding the link alone does
+   not install the files.
+4. Restart Home Assistant when it asks.
+5. Go to **Settings → Devices & services → Add integration** and search for
+   **eufy Life Lights**.
+
+If it still does not appear, check these points:
+
+- The folder `config/custom_components/eufy_e22/manifest.json` must exist after the
+  install. If the files are one folder too deep, Home Assistant ignores them.
+- Look in `config/custom_components/` for loose files from the old HACS install, such
+  as `__init__.py` or `manifest.json`. They break the loader, and Home Assistant logs
+  nothing. Remove them and restart.
+- Open **Settings → System → Logs** and search for `eufy_e22`.
+
 ## What you can control
 
 | Feature | Cloud | Bluetooth |
