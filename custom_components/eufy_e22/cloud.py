@@ -963,16 +963,19 @@ class EufyCloudClient:
             data=encrypted,
             timeout=aiohttp.ClientTimeout(total=30),
         ) as response:
-            response.raise_for_status()
+            status = response.status
             text = await response.text()
             algorithm = response.headers.get("encrypt-algorithm")
 
+        if status != 200:
+            raise EufyLifeCloudError(f"{path} returned HTTP {status}: {text[:120]}")
         if algorithm == "algorithm_ecdh":
             text = self._crypto.decrypt(text, request_time, request_nonce)
         result = json.loads(text)
         if not isinstance(result, dict) or result.get("code") != 0:
             code = result.get("code") if isinstance(result, dict) else "invalid"
-            raise EufyLifeCloudError(f"{path} failed with code {code}")
+            msg = result.get("msg") if isinstance(result, dict) else ""
+            raise EufyLifeCloudError(f"{path} failed with code {code}: {msg}")
         return result.get("data")
 
     # -------------------------------------------------------------------- MQTT
