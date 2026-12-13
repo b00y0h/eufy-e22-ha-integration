@@ -73,6 +73,27 @@ HTTP error. The text after the colon names the host and the status. Eufy moved
 accounts to a new backend in 2026, and the old login host may answer with `404` for
 some accounts. Send that line in an issue.
 
+## If the lights show as unavailable
+
+The integration needs the link to the eufy broker before it can read or change a
+light. Look at the attributes of one light entity:
+
+- `cloud_link: true` means the link to the eufy broker is up.
+- `cloud_online` is what the cloud says about the light.
+- `cloud_last_error` names the last link problem.
+
+To send a useful report, turn on the debug log. Add this to `configuration.yaml` and
+restart Home Assistant:
+
+```yaml
+logger:
+  logs:
+    custom_components.eufy_e22: debug
+```
+
+Then open **Settings → System → Logs**, search for `eufy_e22`, and send the lines
+that start with `eufy cloud` or `The eufy`.
+
 ## What you can control
 
 | Feature | Cloud | Bluetooth |

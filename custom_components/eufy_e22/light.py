@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
@@ -33,6 +34,8 @@ from .const import (
     MODELS,
     TRANSPORT_CLOUD,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -128,6 +131,10 @@ class EufyCloudLightEntity(LightEntity):
             "segments": self._device.segments,
             "effect_id": self._device.effect_id,
             "cloud_effect_id": self._device.cloud_effect_id,
+            "cloud_online": self._device.online,
+            "cloud_link": self._client.connected,
+            "cloud_broker": self._client.broker or None,
+            "cloud_last_error": self._client.last_error,
         }
 
     # ------------------------------------------------------------------ wiring
@@ -142,8 +149,10 @@ class EufyCloudLightEntity(LightEntity):
         self._client.add_listener(self._device.serial, self._handle_update)
         try:
             self._client.request_state(self._device.serial)
-        except EufyLifeCloudError:
-            self._device.online = False
+        except EufyLifeCloudError as err:
+            # Do not mark the light offline here. The link can come up a moment
+            # later, and a light that has not answered yet is not an offline one.
+            _LOGGER.debug("No state request for %s yet: %s", self._device.serial, err)
 
     @callback
     def _handle_update(self) -> None:

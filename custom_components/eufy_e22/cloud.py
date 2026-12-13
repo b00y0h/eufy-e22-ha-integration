@@ -825,6 +825,10 @@ class EufyCloudClient:
         self._listeners: dict[str, set[Callable[[], None]]] = defaultdict(set)
         self._state_events: dict[str, asyncio.Event] = {}
         self._messages = 0
+        self._msg_seq = 0
+        self._seen_topics: set[str] = set()
+        self.broker = ""
+        self.last_error: str | None = None
         self.devices: dict[str, EufyLightDevice] = {}
 
     # ------------------------------------------------------------------ setup
@@ -988,8 +992,12 @@ class EufyCloudClient:
         await asyncio.to_thread(self._start_mqtt, info)
 
     def _start_mqtt(self, info: dict[str, Any]) -> None:
-        """Start the MQTT client in its own thread."""
-        endpoint = _required_string(info, "endpoint_addr")
+        """Connect to the broker in its own thread, and wait until the link is up.
+
+        The link must be up before this returns. Otherwise the light entities are
+        made before the first command can go out, and they stay unavailable.
+        """
+        endpoint, port = _broker_address(info)
         certificate = _required_string(info, "certificate_pem")
         private_key = _required_string(info, "private_key")
 
@@ -1000,25 +1008,41 @@ class EufyCloudClient:
         key_path.write_text(private_key)
         os.chmod(key_path, 0o600)
 
+        # The certificate that eufy sends uses a legacy chain. The broker itself
+        # uses a public CA, so the system trust store is enough.
         context = ssl.create_default_context()
         context.load_cert_chain(cert_path, key_path)
 
+        # The app names its client like this. The broker grants the light topics
+        # to the certificate that this name belongs to.
+        user_id = str(self._auth.get("user_id", ""))
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"ios-eufy_mega-{self._auth.get('user_id', '')}-{self.openudid}",
+            client_id=f"android-eufy_life-{user_id}-{self.openudid}",
             clean_session=True,
             protocol=mqtt.MQTTv311,
         )
         client.tls_set_context(context)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
+        client.on_subscribe = self._on_subscribe
         client.on_message = self._on_message
         client.reconnect_delay_set(min_delay=1, max_delay=60)
-        client.connect_async(endpoint, 8883, 60)
+
+        try:
+            client.connect(endpoint, port, 60)
+        except Exception as err:  # noqa: BLE001 - report the cause to the log
+            files.cleanup()
+            self.last_error = f"broker {endpoint}:{port}: {err}"
+            raise EufyLifeCloudError(
+                f"The eufy broker {endpoint}:{port} refused the link: {err}"
+            ) from err
 
         self._mqtt_files = files
         self._mqtt = client
+        self.broker = f"{endpoint}:{port}"
         client.loop_start()
+        _LOGGER.info("eufy cloud link is up at %s", self.broker)
 
     def _on_connect(
         self,
@@ -1030,6 +1054,7 @@ class EufyCloudClient:
     ) -> None:
         """Subscribe to the topics of each light."""
         if reason_code != 0:
+            self.last_error = f"the broker refused the link: {reason_code}"
             _LOGGER.error("The eufy broker refused the link: %s", reason_code)
             return
         for device in self.devices.values():
@@ -1041,8 +1066,27 @@ class EufyCloudClient:
                 f"cmd/{base}/app/ota/res",
             ):
                 client.subscribe(topic, qos=1)
-            self._loop.call_soon_threadsafe(self.request_state, device.serial)
+            device.online = None
+            self._loop.call_soon_threadsafe(self._request_state_quiet, device.serial)
         self._loop.call_soon_threadsafe(self._notify)
+
+    def _on_subscribe(
+        self,
+        _client: mqtt.Client,
+        _userdata: Any,
+        _mid: int,
+        granted: tuple[int, ...],
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        """Name a topic that the broker refused.
+
+        The broker accepts the subscribe but grants a failure code per topic. A
+        refused topic gives no messages at all, with no other sign.
+        """
+        codes = [getattr(code, "value", code) for code in granted]
+        if any(isinstance(code, int) and code >= 0x80 for code in codes):
+            self.last_error = f"the broker refused a topic grant: {codes}"
+            _LOGGER.warning("The eufy broker refused a topic grant: %s", codes)
 
     def _on_disconnect(
         self,
@@ -1054,6 +1098,7 @@ class EufyCloudClient:
     ) -> None:
         """Report the link as down."""
         if reason_code != 0:
+            self.last_error = f"the broker link dropped: {reason_code}"
             _LOGGER.warning("The eufy broker link dropped: %s", reason_code)
         self._loop.call_soon_threadsafe(self._notify)
 
@@ -1073,6 +1118,10 @@ class EufyCloudClient:
             device = self.devices.get(serial)
             if device is None:
                 return
+
+            if topic not in self._seen_topics:
+                self._seen_topics.add(topic)
+                _LOGGER.info("The eufy cloud sent the first message on %s", topic)
 
             outer = json.loads(payload.decode())
             inner = outer.get("payload") if isinstance(outer, dict) else None
@@ -1103,6 +1152,8 @@ class EufyCloudClient:
         device = self.devices[serial]
         if cmd not in (CMD_REPORT_STATE, CMD_STATE_REPLY):
             return
+        # The light answered, so it is online, whatever an earlier status said.
+        device.online = True
 
         def number(tag: int) -> int | None:
             raw = fields.get(tag)
@@ -1148,13 +1199,19 @@ class EufyCloudClient:
         """Publish one command to the light."""
         if not self.connected or self._mqtt is None:
             raise EufyLifeConnectionError("The cloud link is down")
+        if device.online is False:
+            # A status said the light was offline. Try it anyway: the status is a
+            # cloud hint, and a command costs nothing when the light is away.
+            _LOGGER.debug("Sending to %s while the cloud says it is offline", device.serial)
+
         frame = build_frame(cmd, device.account_id, fields)
+        self._msg_seq = (self._msg_seq + 1) % 1000
         envelope = {
             "head": {
                 "version": "1.0.0.1",
-                "client_id": f"ios-eufy_mega-{device.account_id}-{self.openudid}",
-                "sess_id": "0000",
-                "msg_seq": 1,
+                "client_id": f"android-eufy_life-{self._auth.get('user_id', '')}",
+                "sess_id": "1",
+                "msg_seq": self._msg_seq,
                 "seed": "",
                 "timestamp": int(time.time()),
                 "cmd_status": 1,
@@ -1189,6 +1246,14 @@ class EufyCloudClient:
             CMD_GET_STATE,
             [(0xA3, STATE_REQUEST_ALL.to_bytes(4, "little"))],
         )
+
+    def _request_state_quiet(self, serial: str) -> None:
+        """Ask for the state, and keep a failure in the log, not in the state."""
+        try:
+            self.request_state(serial)
+        except EufyLifeCloudError as err:
+            self.last_error = str(err)
+            _LOGGER.warning("Cannot ask %s for its state: %s", serial, err)
 
     def set_power(self, serial: str, is_on: bool, level: int | None = None) -> None:
         """Switch the light on or off, and set the brightness if given."""
@@ -1326,6 +1391,32 @@ def _unwrap_frame(data: Any) -> bytes | None:
         except UnicodeDecodeError:
             return None
     return None
+
+
+def _broker_address(info: dict[str, Any]) -> tuple[str, int]:
+    """Read the broker host and port from the certificate data.
+
+    The host can arrive with a scheme, a path or a port on it. Keep only the
+    host name and the port.
+    """
+    host = _required_string(info, "endpoint_addr").strip()
+    for prefix in ("mqtts://", "ssl://", "mqtt://", "wss://"):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+    host = host.split("/", 1)[0]
+    port = 8883
+    if ":" in host:
+        host, _, text = host.partition(":")
+        if text.isdigit():
+            port = int(text)
+    extra = info.get("endpoint_port")
+    if isinstance(extra, int) and 0 < extra < 65536:
+        port = extra
+    elif isinstance(extra, str) and extra.isdigit():
+        port = int(extra)
+    if not host:
+        raise EufyLifeCloudError("The broker data has no host")
+    return host, port
 
 
 def _required_string(data: dict[str, Any], key: str) -> str:
