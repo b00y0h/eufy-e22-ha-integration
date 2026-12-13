@@ -1340,7 +1340,8 @@ class EufyCloudClient:
             client.disconnect()
             await asyncio.to_thread(client.loop_stop)
         if self._mqtt_files is not None:
-            self._mqtt_files.cleanup()
+            # Removing the folder reads the disk, so keep it off the main loop.
+            await asyncio.to_thread(self._mqtt_files.cleanup)
             self._mqtt_files = None
 
 
