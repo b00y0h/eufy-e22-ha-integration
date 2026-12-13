@@ -120,7 +120,17 @@ The scene stays in the list after a restart. A scene that the cloud has no defin
 for cannot be added.
 
 To follow this in the log, turn on the debug log (see below) and search for `The light
-runs scene`. The line names the id and the name of each scene that arrives.
+runs scene`. The line names the id and the name of each scene that arrives. The next
+line says if the scene can be written, and how many layers it has. If it cannot be
+written, the log gives the reason and the raw cloud answer, for example:
+
+```
+The scene Candy Cane cannot be written: Unknown layer type 3
+Scene 579388 answer: ...
+```
+
+The effect list shows only the scenes that the integration can send. Send those two
+lines in an issue.
 
 ## Good to know
 

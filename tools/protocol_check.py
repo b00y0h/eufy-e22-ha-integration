@@ -428,7 +428,7 @@ discover = {
 }
 ids = c.collect_effect_ids(discover)
 check("gallery ids are found at any depth", ids == {20001, 10474}, str(ids))
-check("a text id is not an id", c.collect_effect_ids({"light_id": "20001"}) == set())
+check("a text id is not found in the gallery", c.collect_effect_ids({"light_id": "20001"}) == set())
 
 my_layer = {
     "current_layer_type": 1,
@@ -538,6 +538,48 @@ async def learn_check() -> None:
 
 
 asyncio.run(learn_check())
+
+print("17. a personal scene in another shape")
+personal = {
+    "list": [
+        {
+            "light_id": "579388",
+            "name": "Candy Cane",
+            "params": json.dumps(
+                {
+                    "layer": [
+                        {
+                            "current_layer_type": "1",
+                            "color_list": [
+                                0xFF0000,
+                                {"red": 255, "green": 255, "blue": 255},
+                            ],
+                        }
+                    ]
+                }
+            ),
+        }
+    ]
+}
+candy = c.parse_gallery_effects(personal)
+check("a text scene id is read", "Candy Cane" in candy)
+check("a text scene id becomes a number", candy["Candy Cane"].light_id == 579388)
+check("a scattered scene can be written", candy["Candy Cane"].buildable)
+check("a packed number colour is read", c._parse_color_list([0xFF0000]) == [(255, 0, 0)])
+check(
+    "a colour object is read",
+    c._parse_color_list([{"red": 1, "green": 2, "blue": 3}]) == [(1, 2, 3)],
+)
+check("a colour object with one channel is refused", c._parse_color_list([{"red": 1}]) == [])
+check(
+    "a layer type as text is read",
+    dict(c.effect_fields(candy["Candy Cane"]))[0xA5] == bytes((1,)),
+)
+
+bare = {"light_id": 579389, "name": "Bare", "params": [my_layer]}
+check("a layer list in place of the parameters is read", c.parse_effects(
+    {"list": [bare]}
+)["Bare"].buildable)
 
 print()
 if failures:

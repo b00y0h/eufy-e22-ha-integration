@@ -384,7 +384,7 @@ def _layer_header(layer: dict[str, Any]) -> list[int]:
 
 
 def _layer_trailer(layer: dict[str, Any]) -> list[int] | None:
-    kind = layer.get("current_layer_type")
+    kind = _byte(layer.get("current_layer_type"))
     parameter = layer.get("execution_parameter")
     if parameter is None:
         parameter = layer.get("is_lights_move_with_people")
@@ -439,7 +439,8 @@ def _parse_color_list(value: Any) -> list[tuple[int, int, int]]:
     """Read the colour list of a layer.
 
     The catalogue writes the colours as text, for example 'ff0000|00ff00'. A
-    saved scene can write them as a list of numbers instead.
+    saved scene can write them as a list of numbers, as one packed number, or
+    as an object with the three channels.
     """
     if isinstance(value, (list, tuple)):
         colors: list[tuple[int, int, int]] = []
@@ -451,6 +452,15 @@ def _parse_color_list(value: Any) -> list[tuple[int, int, int]]:
                     )
                 except ValueError:
                     return []
+            elif isinstance(item, int) and not isinstance(item, bool):
+                if not 0 <= item <= 0xFFFFFF:
+                    return []
+                colors.append(((item >> 16) & 0xFF, (item >> 8) & 0xFF, item & 0xFF))
+            elif isinstance(item, dict):
+                channels = _color_from_object(item)
+                if channels is None:
+                    return []
+                colors.append(channels)
             elif (
                 isinstance(item, (list, tuple))
                 and len(item) >= 3
@@ -475,8 +485,31 @@ def _parse_color_list(value: Any) -> list[tuple[int, int, int]]:
     return colors
 
 
+def _color_from_object(item: dict[str, Any]) -> tuple[int, int, int] | None:
+    """Read one colour that a scene writes as an object."""
+    for keys in (("red", "green", "blue"), ("r", "g", "b")):
+        parts = [item.get(key) for key in keys]
+        if all(isinstance(part, int) and 0 <= part <= 255 for part in parts):
+            return (parts[0], parts[1], parts[2])
+    packed = item.get("rgb")
+    if isinstance(packed, int) and not isinstance(packed, bool) and 0 <= packed <= 0xFFFFFF:
+        return ((packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF)
+    return None
+
+
+def _layer_colors(layer: dict[str, Any]) -> list[tuple[int, int, int]]:
+    """Read the colours of a layer from the key that the scene uses."""
+    for key in ("colors", "color_list", "colorList", "colors_list", "rgb"):
+        if key not in layer:
+            continue
+        colors = _parse_color_list(layer[key])
+        if colors:
+            return colors
+    return []
+
+
 def _layer_blob(layer: dict[str, Any]) -> bytes:
-    colors = _parse_color_list(layer.get("colors"))
+    colors = _layer_colors(layer)
     trailer = _layer_trailer(layer)
     if not colors or trailer is None:
         raise EufyLifeCloudError("The effect layer cannot be written")
@@ -539,7 +572,14 @@ def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
     elif isinstance(raw, dict):
         params = raw
 
-    layers = params.get("layer")
+    layers = None
+    for key in ("layer", "layers", "layer_list", "light_effect", "effects"):
+        if isinstance(params.get(key), list):
+            layers = params[key]
+            break
+    if layers is None and isinstance(raw, list):
+        # A saved scene can write its layer list in place of the parameters.
+        layers = raw
     effect = EufyEffect(
         light_id=light_id,
         name=name,
@@ -558,10 +598,15 @@ def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
                     raise EufyLifeCloudError("Bad layer")
                 _layer_header(layer)
                 if _layer_trailer(layer) is None:
-                    raise EufyLifeCloudError("Unknown layer type")
-                if not _parse_color_list(layer.get("colors")):
-                    raise EufyLifeCloudError("Bad colours")
-        except EufyLifeCloudError:
+                    raise EufyLifeCloudError(
+                        f"Unknown layer type {layer.get('current_layer_type')!r}"
+                    )
+                if not _layer_colors(layer):
+                    raise EufyLifeCloudError(
+                        f"Bad colours {layer.get('colors')!r}"
+                    )
+        except EufyLifeCloudError as err:
+            _LOGGER.debug("The scene %s cannot be written: %s", name, err)
             return None
         effect.buildable = True
     return effect
@@ -579,6 +624,8 @@ def _walk_presets(node: Any, out: list[dict[str, Any]]) -> None:
             _walk_presets(item, out)
     elif isinstance(node, dict):
         light_id = node.get("light_id")
+        if isinstance(light_id, str) and light_id.isdigit():
+            light_id = int(light_id)
         if (
             isinstance(light_id, int)
             and not isinstance(light_id, bool)
@@ -1065,7 +1112,10 @@ class EufyCloudClient:
     async def _async_learn_effect(self, light_id: int) -> None:
         """Read a scene that the light reported. Keep it for the next start."""
         try:
-            effects = await self._async_fetch_scenes([light_id])
+            detail = await self._async_post(
+                "/app/light/lighteffect/batchget", {"light_id": [light_id]}
+            )
+            effects = parse_gallery_effects(detail)
         except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
             _LOGGER.debug("No definition for the scene %s: %s", light_id, err)
             return
@@ -1074,6 +1124,7 @@ class EufyCloudClient:
                 "The light runs scene %s, and the cloud has no definition for it",
                 light_id,
             )
+            _LOGGER.debug("Scene %s answer: %s", light_id, _short_json(detail))
             return
 
         self.scene_ids.add(light_id)
@@ -1088,6 +1139,16 @@ class EufyCloudClient:
                     device.effect = effect.name
                     device.rgb = None
         _LOGGER.debug("The light runs scene %s: %s", light_id, sorted(effects))
+        for effect in effects.values():
+            _LOGGER.debug(
+                "Scene %s (%s): %d layers, writable %s",
+                effect.light_id,
+                effect.name,
+                len(effect.layers),
+                effect.buildable,
+            )
+        if not any(effect.buildable for effect in effects.values()):
+            _LOGGER.debug("Scene %s answer: %s", light_id, _short_json(detail))
         self._notify()
         if self.on_scene_learned is not None:
             self.on_scene_learned()
@@ -1624,6 +1685,15 @@ def _unwrap_frame(data: Any) -> bytes | None:
         except UnicodeDecodeError:
             return None
     return None
+
+
+def _short_json(data: Any, limit: int = 4000) -> str:
+    """Write an answer as one short line for the debug log."""
+    try:
+        text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = repr(data)
+    return text if len(text) <= limit else f"{text[:limit]}..."
 
 
 def _log_task_error(task: asyncio.Task[None]) -> None:
