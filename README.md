@@ -109,15 +109,18 @@ colour, so Home Assistant shows the colour that was last sent.
 
 ### Your own scenes
 
-The integration reads two lists from the eufy cloud: the preset catalogue and the
-scene gallery of the app. The gallery holds the scenes that you make in the Eufy Life
-app. A scene appears in the effect list when the cloud holds its full definition. A
-scene that the app draws on the phone has no definition in the cloud, so it does not
-appear.
+The eufy cloud does not list the scenes that you make in the Eufy Life app. So the
+integration learns them from the light itself:
 
-To see which scenes arrived without a definition, turn on the debug log (see below)
-and search for `Effects for` and `Scene gallery`. These lines name the scenes that
-arrived without a definition.
+1. Run your scene once in the Eufy Life app.
+2. Wait a few seconds. The light reports the scene id to the cloud.
+3. The integration asks the cloud for that id and adds the scene to the effect list.
+
+The scene stays in the list after a restart. A scene that the cloud has no definition
+for cannot be added.
+
+To follow this in the log, turn on the debug log (see below) and search for `The light
+runs scene`. The line names the id and the name of each scene that arrives.
 
 ## Good to know
 

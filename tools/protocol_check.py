@@ -497,6 +497,48 @@ check("a bad number colour is refused", c._parse_color_list([[255, 0]]) == [])
 wrapped = {"list": [{"light_id": 20013, "name": "Wrapped", "light_effect": {"params": json.dumps({"layer": [my_layer]})}}]}
 check("a single detail object is read", c.parse_gallery_effects(wrapped)["Wrapped"].buildable)
 
+
+print("16. a scene learned from the light")
+
+
+async def learn_check() -> None:
+    client = c.EufyCloudClient(None, "e", "p", "US", "en", "UTC")
+    client.devices["sn"] = c.EufyLightDevice(
+        serial="sn", name="Light", model="T8L02", account_id="acct"
+    )
+
+    async def fake_post(path, _body):
+        check("the scene detail is asked for", path == "/app/light/lighteffect/batchget", path)
+        return {
+            "list": [
+                {
+                    "light_id": 20002,
+                    "name": "Candy Cane",
+                    "light_effect": [
+                        {"params": json.dumps({"layer": [my_layer], "light_effect_speed": 4})}
+                    ],
+                }
+            ]
+        }
+
+    client._async_post = fake_post
+    await client._async_learn_effect(20002)
+    device = client.devices["sn"]
+    check("the learned scene is in the effect list", "Candy Cane" in device.effects)
+    check("the learned scene can be written", device.effects["Candy Cane"].buildable)
+    check("the learned scene id is kept", client.scene_ids == {20002}, str(client.scene_ids))
+    check("the learned scene has its own id", device.effects["Candy Cane"].light_id == 20002)
+
+    async def empty_post(_path, _body):
+        return {"list": []}
+
+    client._async_post = empty_post
+    await client._async_learn_effect(20003)
+    check("an unknown scene is not kept", 20003 not in client.scene_ids)
+
+
+asyncio.run(learn_check())
+
 print()
 if failures:
     print(f"{len(failures)} FAILED")

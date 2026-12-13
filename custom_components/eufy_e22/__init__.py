@@ -62,6 +62,22 @@ async def _async_setup_cloud(hass: HomeAssistant, entry: EufyConfigEntry) -> Non
         },
         openudid=entry.data.get("openudid"),
     )
+    # Scene ids that the lights reported before. The cloud lists only its own
+    # scenes, so a scene of the user is kept here after the light runs it once.
+    client.scene_ids = {
+        value
+        for value in entry.data.get("scene_ids", [])
+        if isinstance(value, int) and value > 0
+    }
+
+    def _remember_scenes() -> None:
+        """Store the scene ids that the lights reported."""
+        data = {**entry.data, "scene_ids": sorted(client.scene_ids)}
+        if data != dict(entry.data):
+            hass.config_entries.async_update_entry(entry, data=data)
+
+    client.on_scene_learned = _remember_scenes
+
     try:
         async with asyncio.timeout(60):
             await client.async_start()

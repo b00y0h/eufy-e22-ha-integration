@@ -935,6 +935,10 @@ class EufyCloudClient:
         self._messages = 0
         self._msg_seq = 0
         self._seen_topics: set[str] = set()
+        # Scene ids that the light reported and the cloud lists do not hold.
+        self.scene_ids: set[int] = set()
+        self._learned: set[int] = set()
+        self.on_scene_learned: Callable[[], None] | None = None
         self.broker = ""
         self.last_error: str | None = None
         self.devices: dict[str, EufyLightDevice] = {}
@@ -960,6 +964,13 @@ class EufyCloudClient:
         if not self.devices:
             raise EufyLifeNoLightsError("No eufy E22 light on this account")
         gallery = await self._async_load_gallery_effects()
+        if self.scene_ids:
+            try:
+                known = await self._async_fetch_scenes(sorted(self.scene_ids))
+            except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
+                _LOGGER.debug("No detail for the known scenes: %s", err)
+            else:
+                merge_effects(gallery, known)
         for device in self.devices.values():
             effects: dict[str, EufyEffect] = {}
             try:
@@ -1007,17 +1018,11 @@ class EufyCloudClient:
         )
         if not ids:
             return {}
-        effects: dict[str, EufyEffect] = {}
-        for start in range(0, len(ids), GALLERY_BATCH):
-            chunk = ids[start : start + GALLERY_BATCH]
-            try:
-                detail = await self._async_post(
-                    "/app/light/lighteffect/batchget", {"light_id": chunk}
-                )
-            except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
-                _LOGGER.debug("No detail for %d scenes: %s", len(chunk), err)
-                continue
-            effects.update(parse_gallery_effects(detail))
+        try:
+            effects = await self._async_fetch_scenes(ids)
+        except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
+            _LOGGER.debug("No detail for the %d gallery scenes: %s", len(ids), err)
+            return {}
 
         idle = sorted(name for name, effect in effects.items() if not effect.buildable)
         _LOGGER.debug(
@@ -1027,6 +1032,65 @@ class EufyCloudClient:
             idle[:40],
         )
         return effects
+
+    async def _async_fetch_scenes(self, ids: list[int]) -> dict[str, EufyEffect]:
+        """Ask the cloud for the full definition of each scene id."""
+        effects: dict[str, EufyEffect] = {}
+        for start in range(0, len(ids), GALLERY_BATCH):
+            chunk = ids[start : start + GALLERY_BATCH]
+            detail = await self._async_post(
+                "/app/light/lighteffect/batchget", {"light_id": chunk}
+            )
+            effects.update(parse_gallery_effects(detail))
+        return effects
+
+    def _learn_effect_later(self, light_id: int) -> None:
+        """Ask later for a scene that the light reported but the lists lack."""
+        if light_id <= 0 or light_id in self._learned:
+            return
+        if any(effect.light_id == light_id for effect in self._all_effects()):
+            return
+        self._learned.add(light_id)
+        task = self._loop.create_task(self._async_learn_effect(light_id))
+        task.add_done_callback(_log_task_error)
+
+    def _all_effects(self) -> list[EufyEffect]:
+        """Return every effect of every light."""
+        return [
+            effect
+            for device in self.devices.values()
+            for effect in device.effects.values()
+        ]
+
+    async def _async_learn_effect(self, light_id: int) -> None:
+        """Read a scene that the light reported. Keep it for the next start."""
+        try:
+            effects = await self._async_fetch_scenes([light_id])
+        except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
+            _LOGGER.debug("No definition for the scene %s: %s", light_id, err)
+            return
+        if not effects:
+            _LOGGER.debug(
+                "The light runs scene %s, and the cloud has no definition for it",
+                light_id,
+            )
+            return
+
+        self.scene_ids.add(light_id)
+        for device in self.devices.values():
+            merge_effects(device.effects, effects)
+            for effect in effects.values():
+                if (
+                    effect.light_id == light_id
+                    and effect.buildable
+                    and device.cloud_effect_id == light_id
+                ):
+                    device.effect = effect.name
+                    device.rgb = None
+        _LOGGER.debug("The light runs scene %s: %s", light_id, sorted(effects))
+        self._notify()
+        if self.on_scene_learned is not None:
+            self.on_scene_learned()
 
     async def _async_ensure_auth(self) -> None:
         """Log in now, or use the stored token until it is close to expiry."""
@@ -1343,6 +1407,7 @@ class EufyCloudClient:
                 device.rgb = None
                 device.effect = None
             device.effect_id = effect_id
+            self._learn_effect_later(effect_id)
         cloud_effect = number(STATE_CLOUD_EFFECT)
         if cloud_effect is not None:
             device.cloud_effect_id = cloud_effect
@@ -1352,6 +1417,8 @@ class EufyCloudClient:
                         device.effect = effect.name
                         device.rgb = None
                         break
+                else:
+                    self._learn_effect_later(cloud_effect)
 
         event = self._state_events.get(serial)
         if event is not None and device.is_on is not None:
@@ -1557,6 +1624,15 @@ def _unwrap_frame(data: Any) -> bytes | None:
         except UnicodeDecodeError:
             return None
     return None
+
+
+def _log_task_error(task: asyncio.Task[None]) -> None:
+    """Write the error of a background task to the debug log."""
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        _LOGGER.debug("A scene lookup failed: %s", error)
 
 
 def _broker_address(info: dict[str, Any]) -> tuple[str, int]:
