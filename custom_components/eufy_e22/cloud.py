@@ -93,6 +93,10 @@ HEADER_LEN = 9
 STATE_TIMEOUT = 5.0
 EFFECT_BRIGHTNESS_DELAY = 0.2
 
+# The app gallery is read in batches. Keep the number of calls small.
+GALLERY_BATCH = 100
+MAX_GALLERY_IDS = 500
+
 
 class EufyLifeAuthError(Exception):
     """The eufy account rejected the credentials."""
@@ -539,6 +543,71 @@ def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
     return effect
 
 
+def _effect_from_entry(entry: dict[str, Any]) -> EufyEffect | None:
+    """Read one entry of the app scene gallery. Return None if it is not complete."""
+    first = None
+    items = entry.get("light_effect")
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        first = items[0]
+    preset = {
+        "light_id": entry.get("light_id"),
+        "name": entry.get("name"),
+        "params": entry.get("params"),
+        "brightness": entry.get("brightness"),
+    }
+    if first is not None:
+        preset["params"] = first.get("params", preset["params"])
+        preset["brightness"] = first.get("brightness", preset["brightness"])
+    return _effect_from_preset(preset)
+
+
+def parse_gallery_effects(data: Any) -> dict[str, EufyEffect]:
+    """Read an app scene gallery answer into a map of name to effect.
+
+    The app gallery is a list of effect rows. Each row holds its definition on
+    its first `light_effect` item, or on the row itself.
+    """
+    effects: dict[str, EufyEffect] = {}
+    entries = data.get("list") if isinstance(data, dict) else None
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        effect = _effect_from_entry(entry)
+        if effect is not None:
+            effects[effect.name] = effect
+    return effects
+
+
+def collect_effect_ids(node: Any) -> set[int]:
+    """Find every effect id in an answer, at any depth."""
+    found: set[int] = set()
+    if isinstance(node, list):
+        for item in node:
+            found |= collect_effect_ids(item)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("light_id", "scene_id") and isinstance(value, int) and not isinstance(value, bool):
+                found.add(value)
+            else:
+                found |= collect_effect_ids(value)
+    return found
+
+
+def merge_effects(
+    base: dict[str, EufyEffect], extra: dict[str, EufyEffect]
+) -> dict[str, EufyEffect]:
+    """Add the effects that the base map does not have yet.
+
+    A name that the base map has but cannot write is replaced, so a scene keeps
+    the definition that can go to the light.
+    """
+    for name, effect in extra.items():
+        current = base.get(name)
+        if current is None or (not current.buildable and effect.buildable):
+            base[name] = effect
+    return base
+
+
 def parse_effects(data: Any) -> dict[str, EufyEffect]:
     """Read the effect catalogue into a map of name to effect."""
     effects: dict[str, EufyEffect] = {}
@@ -851,9 +920,11 @@ class EufyCloudClient:
         await self._async_load_devices()
         if not self.devices:
             raise EufyLifeNoLightsError("No eufy E22 light on this account")
+        gallery = await self._async_load_gallery_effects()
         for device in self.devices.values():
+            effects: dict[str, EufyEffect] = {}
             try:
-                device.effects = parse_effects(
+                effects = parse_effects(
                     await self._async_post(
                         "/app/light/lightmode/list",
                         {"sns": [device.serial], "light_type": None, "scene_id": None},
@@ -861,7 +932,49 @@ class EufyCloudClient:
                 )
             except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError):
                 _LOGGER.debug("No effect catalogue for %s", device.serial)
+            device.effects = merge_effects(effects, gallery)
+            writable = sum(1 for effect in device.effects.values() if effect.buildable)
+            _LOGGER.debug(
+                "Effects for %s: %d known, %d writable",
+                device.serial,
+                len(device.effects),
+                writable,
+            )
         await self._async_start_mqtt()
+
+    async def _async_load_gallery_effects(self) -> dict[str, EufyEffect]:
+        """Read the scene gallery of the app, which holds the user's own scenes.
+
+        The catalogue of presets does not list the scenes that a user makes in
+        the app. The gallery does: it gives their ids, and the detail call gives
+        their layers. A scene that the app draws on the phone has no layers, so
+        it stays out of the effect list.
+        """
+        try:
+            discover = await self._async_post("/app/light/discover/list", {})
+        except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
+            _LOGGER.debug("No scene gallery: %s", err)
+            return {}
+
+        ids = sorted(collect_effect_ids(discover))[:MAX_GALLERY_IDS]
+        if not ids:
+            return {}
+        effects: dict[str, EufyEffect] = {}
+        for start in range(0, len(ids), GALLERY_BATCH):
+            chunk = ids[start : start + GALLERY_BATCH]
+            try:
+                detail = await self._async_post(
+                    "/app/light/lighteffect/batchget", {"light_id": chunk}
+                )
+            except (aiohttp.ClientError, TimeoutError, EufyLifeCloudError, ValueError) as err:
+                _LOGGER.debug("No detail for %d scenes: %s", len(chunk), err)
+                continue
+            effects.update(parse_gallery_effects(detail))
+
+        idle = sorted(name for name, effect in effects.items() if not effect.buildable)
+        if idle:
+            _LOGGER.debug("Scenes without a writable definition: %s", idle)
+        return effects
 
     async def _async_ensure_auth(self) -> None:
         """Log in now, or use the stored token until it is close to expiry."""

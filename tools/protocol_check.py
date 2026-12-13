@@ -417,6 +417,56 @@ async def login_check() -> None:
 
 asyncio.run(login_check())
 
+print("15. cloud scene gallery")
+import json  # noqa: E402
+
+discover = {
+    "discover": [
+        {"category": "Mine", "scenes": [{"scene_id": 20001, "name": "My scene"}]},
+        {"items": [{"list": [{"light_id": 10474}]}]},
+    ]
+}
+ids = c.collect_effect_ids(discover)
+check("gallery ids are found at any depth", ids == {20001, 10474}, str(ids))
+check("a text id is not an id", c.collect_effect_ids({"light_id": "20001"}) == set())
+
+my_layer = {
+    "current_layer_type": 1,
+    "colors": "ff0000|00ff00",
+    "brightness_value": 80,
+}
+gallery = {
+    "list": [
+        {
+            "light_id": 20001,
+            "name": "My scene",
+            "light_effect": [
+                {"params": json.dumps({"layer": [my_layer], "light_effect_speed": 3})}
+            ],
+        },
+        {
+            "light_id": 20002,
+            "name": "Preview only",
+            "light_effect": [{"rgb_hex": "ff0000"}],
+        },
+    ]
+}
+scenes = c.parse_gallery_effects(gallery)
+check("a saved scene is read", "My scene" in scenes)
+check("a saved scene can be written", scenes["My scene"].buildable)
+check("a saved scene keeps its id", scenes["My scene"].light_id == 20001)
+check("a preview without layers is not writable", not scenes["Preview only"].buildable)
+check("a row without a name is dropped", c.parse_gallery_effects(
+    {"list": [{"light_id": 1, "params": "{}"}]}
+) == {})
+
+idle = c.EufyEffect(light_id=1, name="My scene", buildable=False)
+good = c.EufyEffect(light_id=1, name="My scene", buildable=True)
+check("a writable scene replaces an idle one", c.merge_effects({"My scene": idle}, {"My scene": good})["My scene"].buildable)
+check("a writable scene is kept", c.merge_effects({"My scene": good}, {"My scene": idle})["My scene"].buildable)
+check("a new scene is added", "Other" in c.merge_effects({}, {"Other": good}))
+check("a scene command uses its own id", dict(c.effect_fields(scenes["My scene"]))[0xA3] == (20001).to_bytes(4, "little"))
+
 print()
 if failures:
     print(f"{len(failures)} FAILED")

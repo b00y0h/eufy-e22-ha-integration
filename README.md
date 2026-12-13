@@ -107,6 +107,17 @@ that start with `eufy cloud` or `The eufy`.
 The light reports on/off, brightness and the running effect. It does not report its
 colour, so Home Assistant shows the colour that was last sent.
 
+### Your own scenes
+
+The integration reads two lists from the eufy cloud: the preset catalogue and the
+scene gallery of the app. The gallery holds the scenes that you make in the Eufy Life
+app. A scene appears in the effect list when the cloud holds its full definition. A
+scene that the app draws on the phone has no definition in the cloud, so it does not
+appear.
+
+To see which scenes arrived without a definition, turn on the debug log (see below)
+and search for `Scenes without a writable definition`. That line names them.
+
 ## Good to know
 
 - The integration logs in again by itself when the token expires. It stores the
