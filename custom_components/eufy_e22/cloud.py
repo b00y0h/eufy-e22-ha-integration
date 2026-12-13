@@ -350,6 +350,17 @@ def color_fields(rgb: tuple[int, int, int], segments: int) -> list[tuple[int, by
     ]
 
 
+def _int_field(value: Any, default: int = 0) -> int:
+    """Read a whole number from a scene field, or return the default."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return default
+
+
 def _byte(value: Any) -> int:
     """Read one byte of a catalogue field. A list is refused: its packing is unknown."""
     if value is None:
@@ -508,6 +519,45 @@ def _layer_colors(layer: dict[str, Any]) -> list[tuple[int, int, int]]:
     return []
 
 
+def _detail_colors(value: Any) -> list[tuple[int, tuple[int, int, int]]]:
+    """Read the per-light colours of a scene.
+
+    A scene that the app builds on the phone writes one row per light, for
+    example `{"pos": 0, "rgb_hex": "ff0c10"}`. The light number can be text.
+    """
+    if not isinstance(value, (list, tuple)):
+        return []
+    detail: list[tuple[int, tuple[int, int, int]]] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, dict):
+            return []
+        colors = _parse_color_list(
+            [item.get("rgb_hex", item.get("rgb", item.get("color")))]
+        )
+        if not colors:
+            return []
+        detail.append((_int_field(item.get("pos"), index) & 0xFF, colors[0]))
+    return detail
+
+
+def _dynamic_palette(
+    detail: list[tuple[int, tuple[int, int, int]]],
+) -> tuple[list[tuple[int, int, int]], list[list[int]]]:
+    """Group the lights of a scene by colour, in the order the colours appear.
+
+    The frame holds each colour once, then the lights that use it.
+    """
+    palette: list[tuple[int, int, int]] = []
+    slots: dict[tuple[int, int, int], list[int]] = {}
+    for position, color in detail:
+        if color not in slots:
+            slots[color] = []
+            palette.append(color)
+        if position not in slots[color]:
+            slots[color].append(position)
+    return palette, [slots[color] for color in palette]
+
+
 def _layer_blob(layer: dict[str, Any]) -> bytes:
     colors = _layer_colors(layer)
     trailer = _layer_trailer(layer)
@@ -532,6 +582,11 @@ class EufyEffect:
     execution_mode: int = 0
     brightness: int | None = None
     buildable: bool = False
+    # A scene that the app sends as a dynamic colour frame, not as layers.
+    dynamic: int | None = None
+    direction: int = 0
+    palette: list[tuple[int, int, int]] = field(default_factory=list)
+    palette_slots: list[list[int]] = field(default_factory=list)
 
 
 def effect_fields(effect: EufyEffect) -> list[tuple[int, bytes]]:
@@ -548,6 +603,71 @@ def effect_fields(effect: EufyEffect) -> list[tuple[int, bytes]]:
     for index, layer in enumerate(effect.layers):
         fields.append((0xA9 + index, _layer_blob(layer)))
     return fields
+
+
+def dynamic_fields(effect: EufyEffect) -> list[tuple[int, bytes]]:
+    """Build the fields of a dynamic colour scene, as the app sends it.
+
+    A scene that the app builds on the phone has no layers. It carries an
+    effect id, one palette of colours, and the lights that use each colour.
+    The light takes this in the colour command, not the layer command.
+    """
+    if (
+        not effect.buildable
+        or effect.dynamic is None
+        or not effect.palette
+        or not effect.palette_slots
+    ):
+        raise EufyLifeCloudError(f"The effect {effect.name} cannot be written")
+    if not 0 < effect.dynamic <= 0xFFFF:
+        raise EufyLifeCloudError("The scene effect id is out of range")
+
+    palette = bytearray((len(effect.palette) & 0xFF,))
+    for color in effect.palette:
+        palette += rgbcw_block(*color)
+    slots = bytearray()
+    for positions in effect.palette_slots:
+        slots.append(len(positions) & 0xFF)
+        slots += bytes(position & 0xFF for position in positions)
+
+    return [
+        (0xA3, effect.dynamic.to_bytes(2, "little")),
+        (0xA4, (effect.direction & 0xFFFF).to_bytes(2, "little")),
+        (0xA5, bytes((effect.speed & 0xFF,))),
+        (0xA6, bytes(palette)),
+        (0xA7, bytes(slots)),
+        (0xA8, bytes((100,))),
+        (0xA9, bytes(5)),
+        (0xAA, bytes(1)),
+        (0xAC, (effect.light_id & 0xFFFFFFFF).to_bytes(4, "little")),
+        (0xAE, bytes(1)),
+        (0xB0, bytes(1)),
+    ]
+
+
+def _read_dynamic(effect: EufyEffect, preset: dict[str, Any]) -> None:
+    """Read a scene that the app writes as a dynamic colour frame.
+
+    The scene gives its effect id in `dynamic` and the colour of each light in
+    `light_detail_info`. The app draws this one on the phone, so the cloud has
+    no layers for it, and the layer command cannot carry it.
+    """
+    dynamic = _int_field(preset.get("dynamic"), 0)
+    if not 0 < dynamic <= 0xFFFF:
+        return
+    detail = _detail_colors(preset.get("light_detail_info"))
+    if not detail:
+        _LOGGER.debug("The scene %s has no per-light colours", effect.name)
+        return
+    palette, slots = _dynamic_palette(detail)
+    if not palette:
+        return
+    effect.dynamic = dynamic
+    effect.direction = _int_field(preset.get("dynamic_direct"), 0)
+    effect.speed = _int_field(preset.get("speed"), effect.speed) or effect.speed
+    effect.palette = palette
+    effect.palette_slots = slots
+    effect.buildable = True
 
 
 def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
@@ -609,6 +729,8 @@ def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
             _LOGGER.debug("The scene %s cannot be written: %s", name, err)
             return None
         effect.buildable = True
+    else:
+        _read_dynamic(effect, preset)
     return effect
 
 
@@ -651,8 +773,19 @@ def _effect_from_entry(entry: dict[str, Any]) -> EufyEffect | None:
         "brightness": entry.get("brightness"),
     }
     if first is not None:
-        preset["params"] = first.get("params", preset["params"])
-        preset["brightness"] = first.get("brightness", preset["brightness"])
+        # The definition sits on the first item, or on the row itself.
+        for key in (
+            "params",
+            "brightness",
+            "rgb_hex",
+            "dynamic",
+            "dynamic_direct",
+            "speed",
+            "light_detail_info",
+        ):
+            value = first.get(key)
+            if value not in (None, ""):
+                preset[key] = value
     return _effect_from_preset(preset)
 
 
@@ -1095,7 +1228,11 @@ class EufyCloudClient:
         """Ask later for a scene that the light reported but the lists lack."""
         if light_id <= 0 or light_id in self._learned:
             return
-        if any(effect.light_id == light_id for effect in self._all_effects()):
+        # A dynamic scene reports its own effect id, which is not a scene id.
+        if any(
+            effect.light_id == light_id or effect.dynamic == light_id
+            for effect in self._all_effects()
+        ):
             return
         self._learned.add(light_id)
         task = self._loop.create_task(self._async_learn_effect(light_id))
@@ -1141,10 +1278,11 @@ class EufyCloudClient:
         _LOGGER.debug("The light runs scene %s: %s", light_id, sorted(effects))
         for effect in effects.values():
             _LOGGER.debug(
-                "Scene %s (%s): %d layers, writable %s",
+                "Scene %s (%s): %d layers, dynamic %s, writable %s",
                 effect.light_id,
                 effect.name,
                 len(effect.layers),
+                effect.dynamic,
                 effect.buildable,
             )
         if not any(effect.buildable for effect in effects.values()):
@@ -1581,7 +1719,10 @@ class EufyCloudClient:
         effect = device.effects.get(name)
         if effect is None:
             raise EufyLifeCloudError(f"Unknown effect: {name}")
-        self._publish(device, CMD_SET_EFFECT, effect_fields(effect))
+        if effect.dynamic is not None:
+            self._publish(device, CMD_SET_COLOR, dynamic_fields(effect))
+        else:
+            self._publish(device, CMD_SET_EFFECT, effect_fields(effect))
         if effect.brightness is not None:
             await asyncio.sleep(EFFECT_BRIGHTNESS_DELAY)
             self._publish(device, CMD_SET_POWER, [(TAG_LEVEL, bytes((effect.brightness,)))])

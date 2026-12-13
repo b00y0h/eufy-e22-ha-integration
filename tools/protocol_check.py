@@ -581,6 +581,70 @@ check("a layer list in place of the parameters is read", c.parse_effects(
     {"list": [bare]}
 )["Bare"].buildable)
 
+print("18. a scene that the app draws on the phone")
+candy_answer = {
+    "list": [
+        {
+            "light_id": 369844,
+            "name": "Candy Cane",
+            "params": "",
+            "rgb_hex": "fdfff7|ff0c10|ff0111",
+            "light_effect": [
+                {
+                    "brightness": 50,
+                    "dynamic": "20002",
+                    "dynamic_direct": "",
+                    "params": "",
+                    "speed": 4,
+                    "light_detail_info": [
+                        {"pos": 0, "rgb_hex": "ff0c10", "state": 2},
+                        {"pos": 1, "rgb_hex": "ff0111", "state": 2},
+                        {"pos": 2, "rgb_hex": "fdfff7", "state": 2},
+                        {"pos": 3, "rgb_hex": "fdfff7", "state": 2},
+                        {"pos": 4, "rgb_hex": "ff0c10", "state": 2},
+                        {"pos": 5, "rgb_hex": "ff0111", "state": 2},
+                        {"pos": 6, "rgb_hex": "fdfff7", "state": 2},
+                        {"pos": 7, "rgb_hex": "fdfff7", "state": 2},
+                    ],
+                }
+            ],
+        }
+    ]
+}
+phone = c.parse_gallery_effects(candy_answer)["Candy Cane"]
+check("the phone scene can be written", phone.buildable)
+check("the phone scene keeps its id", phone.light_id == 369844)
+check("the phone scene has no layers", phone.layers == [])
+check("the phone scene has its dynamic id", phone.dynamic == 20002, str(phone.dynamic))
+check("the phone scene groups three colours", len(phone.palette) == 3, str(phone.palette))
+check("the phone scene keeps its speed", phone.speed == 4, str(phone.speed))
+check("the phone scene keeps its brightness", phone.brightness == 50)
+phone_fields = dict(c.dynamic_fields(phone))
+check("the dynamic id is two bytes", phone_fields[0xA3] == b"\x22\x4e", phone_fields[0xA3].hex())
+check("the direction is zero", phone_fields[0xA4] == b"\x00\x00")
+check("the speed is four", phone_fields[0xA5] == b"\x04")
+check(
+    "the palette has three colours of five channels",
+    phone_fields[0xA6][:1] == b"\x03" and len(phone_fields[0xA6]) == 16,
+    str(len(phone_fields[0xA6])),
+)
+check(
+    "the light map groups the colours",
+    phone_fields[0xA7] == bytes([2, 0, 4, 2, 1, 5, 4, 2, 3, 6, 7]),
+    phone_fields[0xA7].hex(),
+)
+check(
+    "the scene id goes in the cloud field",
+    phone_fields[0xAC] == (369844).to_bytes(4, "little"),
+)
+check("the dynamic frame is not a layer frame", phone_fields[0xB0] == b"\x00")
+check(
+    "a scene without per-light colours is refused",
+    not c.parse_gallery_effects(
+        {"list": [{"light_id": 1, "name": "Empty", "light_effect": [{"dynamic": 20002}]}]}
+    )["Empty"].buildable,
+)
+
 print()
 if failures:
     print(f"{len(failures)} FAILED")

@@ -9,5 +9,5 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/n-grounds/eufy-e22-ha-integration/issues",
   "requirements": ["bleak>=0.22.0", "cryptography>=41.0.0", "paho-mqtt>=2.1.0"],
-  "version": "0.0.11"
+  "version": "0.0.12"
 }

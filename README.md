@@ -121,13 +121,18 @@ for cannot be added.
 
 To follow this in the log, turn on the debug log (see below) and search for `The light
 runs scene`. The line names the id and the name of each scene that arrives. The next
-line says if the scene can be written, and how many layers it has. If it cannot be
-written, the log gives the reason and the raw cloud answer, for example:
+line says if the scene can be written, how many layers it has, and whether the app
+draws it on the phone (the dynamic id). If it cannot be written, the log gives the
+reason and the raw cloud answer, for example:
 
 ```
 The scene Candy Cane cannot be written: Unknown layer type 3
 Scene 579388 answer: ...
 ```
+
+A scene that the app draws on the phone has no layers. The integration sends it as a
+dynamic colour frame: the effect id, one palette, and the lights that use each colour,
+as the cloud answer gives them.
 
 The effect list shows only the scenes that the integration can send. Send those two
 lines in an issue.
