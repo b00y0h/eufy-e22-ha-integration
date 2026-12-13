@@ -436,10 +436,34 @@ def _layer_trailer(layer: dict[str, Any]) -> list[int] | None:
 
 
 def _parse_color_list(value: Any) -> list[tuple[int, int, int]]:
-    """Read the colour list of a layer, for example 'ff0000|00ff00'."""
+    """Read the colour list of a layer.
+
+    The catalogue writes the colours as text, for example 'ff0000|00ff00'. A
+    saved scene can write them as a list of numbers instead.
+    """
+    if isinstance(value, (list, tuple)):
+        colors: list[tuple[int, int, int]] = []
+        for item in value:
+            if isinstance(item, str) and len(item) == 6:
+                try:
+                    colors.append(
+                        (int(item[0:2], 16), int(item[2:4], 16), int(item[4:6], 16))
+                    )
+                except ValueError:
+                    return []
+            elif (
+                isinstance(item, (list, tuple))
+                and len(item) >= 3
+                and all(isinstance(part, int) and 0 <= part <= 255 for part in item[:3])
+            ):
+                colors.append((item[0], item[1], item[2]))
+            else:
+                return []
+        return colors
+
     if not isinstance(value, str):
         return []
-    colors: list[tuple[int, int, int]] = []
+    colors = []
     for item in value.split("|"):
         item = item.strip()
         if len(item) != 6:
@@ -543,12 +567,36 @@ def _effect_from_preset(preset: dict[str, Any]) -> EufyEffect | None:
     return effect
 
 
+def _walk_presets(node: Any, out: list[dict[str, Any]]) -> None:
+    """Find every scene definition in an answer, at any depth.
+
+    The cloud puts scenes under different branches for presets and for saved
+    scenes, and the branch names are not stable. A row with a number id and a
+    text name is a scene, wherever it sits.
+    """
+    if isinstance(node, list):
+        for item in node:
+            _walk_presets(item, out)
+    elif isinstance(node, dict):
+        light_id = node.get("light_id")
+        if (
+            isinstance(light_id, int)
+            and not isinstance(light_id, bool)
+            and isinstance(node.get("name"), str)
+        ):
+            out.append(node)
+        for value in node.values():
+            _walk_presets(value, out)
+
+
 def _effect_from_entry(entry: dict[str, Any]) -> EufyEffect | None:
     """Read one entry of the app scene gallery. Return None if it is not complete."""
     first = None
     items = entry.get("light_effect")
     if isinstance(items, list) and items and isinstance(items[0], dict):
         first = items[0]
+    elif isinstance(items, dict):
+        first = items
     preset = {
         "light_id": entry.get("light_id"),
         "name": entry.get("name"),
@@ -568,10 +616,9 @@ def parse_gallery_effects(data: Any) -> dict[str, EufyEffect]:
     its first `light_effect` item, or on the row itself.
     """
     effects: dict[str, EufyEffect] = {}
-    entries = data.get("list") if isinstance(data, dict) else None
-    for entry in entries or []:
-        if not isinstance(entry, dict):
-            continue
+    rows: list[dict[str, Any]] = []
+    _walk_presets(data, rows)
+    for entry in rows:
         effect = _effect_from_entry(entry)
         if effect is not None:
             effects[effect.name] = effect
@@ -611,20 +658,12 @@ def merge_effects(
 def parse_effects(data: Any) -> dict[str, EufyEffect]:
     """Read the effect catalogue into a map of name to effect."""
     effects: dict[str, EufyEffect] = {}
-    if not isinstance(data, dict) or not isinstance(data.get("list"), list):
-        return effects
-    for category in data["list"]:
-        if not isinstance(category, dict):
-            continue
-        for scene in category.get("scene_info") or []:
-            if not isinstance(scene, dict):
-                continue
-            for preset in scene.get("light") or []:
-                if not isinstance(preset, dict):
-                    continue
-                effect = _effect_from_preset(preset)
-                if effect is not None:
-                    effects[effect.name] = effect
+    presets: list[dict[str, Any]] = []
+    _walk_presets(data, presets)
+    for preset in presets:
+        effect = _effect_from_preset(preset)
+        if effect is not None:
+            merge_effects(effects, {effect.name: effect})
     return effects
 
 
@@ -934,11 +973,15 @@ class EufyCloudClient:
                 _LOGGER.debug("No effect catalogue for %s", device.serial)
             device.effects = merge_effects(effects, gallery)
             writable = sum(1 for effect in device.effects.values() if effect.buildable)
+            idle = sorted(
+                name for name, effect in device.effects.items() if not effect.buildable
+            )
             _LOGGER.debug(
-                "Effects for %s: %d known, %d writable",
+                "Effects for %s: %d known, %d writable; not writable: %s",
                 device.serial,
                 len(device.effects),
                 writable,
+                idle[:40],
             )
         await self._async_start_mqtt()
 
@@ -957,6 +1000,11 @@ class EufyCloudClient:
             return {}
 
         ids = sorted(collect_effect_ids(discover))[:MAX_GALLERY_IDS]
+        _LOGGER.debug(
+            "Scene gallery: %s top keys, %d ids",
+            sorted(discover)[:20] if isinstance(discover, dict) else type(discover).__name__,
+            len(ids),
+        )
         if not ids:
             return {}
         effects: dict[str, EufyEffect] = {}
@@ -972,8 +1020,12 @@ class EufyCloudClient:
             effects.update(parse_gallery_effects(detail))
 
         idle = sorted(name for name, effect in effects.items() if not effect.buildable)
-        if idle:
-            _LOGGER.debug("Scenes without a writable definition: %s", idle)
+        _LOGGER.debug(
+            "Scene gallery: %d rows, %d writable; not writable: %s",
+            len(effects),
+            len(effects) - len(idle),
+            idle[:40],
+        )
         return effects
 
     async def _async_ensure_auth(self) -> None:

@@ -116,7 +116,8 @@ scene that the app draws on the phone has no definition in the cloud, so it does
 appear.
 
 To see which scenes arrived without a definition, turn on the debug log (see below)
-and search for `Scenes without a writable definition`. That line names them.
+and search for `Effects for` and `Scene gallery`. These lines name the scenes that
+arrived without a definition.
 
 ## Good to know
 

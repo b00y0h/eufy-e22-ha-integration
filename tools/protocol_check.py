@@ -459,6 +459,7 @@ check("a preview without layers is not writable", not scenes["Preview only"].bui
 check("a row without a name is dropped", c.parse_gallery_effects(
     {"list": [{"light_id": 1, "params": "{}"}]}
 ) == {})
+check("a preview row has no layers", scenes["Preview only"].layers == [])
 
 idle = c.EufyEffect(light_id=1, name="My scene", buildable=False)
 good = c.EufyEffect(light_id=1, name="My scene", buildable=True)
@@ -466,6 +467,35 @@ check("a writable scene replaces an idle one", c.merge_effects({"My scene": idle
 check("a writable scene is kept", c.merge_effects({"My scene": good}, {"My scene": idle})["My scene"].buildable)
 check("a new scene is added", "Other" in c.merge_effects({}, {"Other": good}))
 check("a scene command uses its own id", dict(c.effect_fields(scenes["My scene"]))[0xA3] == (20001).to_bytes(4, "little"))
+
+nested = {
+    "list": [{"scene_info": [{"light": []}]}],
+    "my_scene": [
+        {
+            "light_id": 20011,
+            "name": "Mine",
+            "params": json.dumps({"layer": [my_layer]}),
+        }
+    ],
+}
+found = c.parse_effects(nested)
+check("a saved scene is found in any branch", found.get("Mine") is not None)
+check("a saved scene from a branch can be written", found["Mine"].buildable)
+
+array_colors = {
+    "light_id": 20012,
+    "name": "Arrays",
+    "params": json.dumps(
+        {"layer": [{"current_layer_type": 1, "colors": [[255, 0, 0], [0, 255, 0]]}]}
+    ),
+}
+array_scene = c.parse_effects({"list": [array_colors]})
+check("a colour list of numbers is read", array_scene["Arrays"].buildable)
+check("the first number colour is red", c._parse_color_list([[255, 0, 0]]) == [(255, 0, 0)])
+check("a bad number colour is refused", c._parse_color_list([[255, 0]]) == [])
+
+wrapped = {"list": [{"light_id": 20013, "name": "Wrapped", "light_effect": {"params": json.dumps({"layer": [my_layer]})}}]}
+check("a single detail object is read", c.parse_gallery_effects(wrapped)["Wrapped"].buildable)
 
 print()
 if failures:
