@@ -1441,16 +1441,19 @@ class EufyCloudClient:
         context = ssl.create_default_context()
         context.load_cert_chain(cert_path, key_path)
 
-        # The app names its client like this. The broker grants the light topics
-        # to the certificate that this name belongs to.
+        # The broker refuses the link ("Not authorized") unless the client id
+        # follows the app's format and the username is the certificate's thing
+        # name, as eufy-clean does for the same aiot-mqtt broker.
         user_id = str(self._auth.get("user_id", ""))
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"android-eufy_life-{user_id}-{self.openudid}",
+            client_id=f"android-{info.get('app_name') or 'eufy_life'}-eufy_android_{self.openudid}_{info.get('user_id') or user_id}-{int(time.time() * 1000)}",
             clean_session=True,
             protocol=mqtt.MQTTv311,
         )
         client.tls_set_context(context)
+        if info.get("thing_name"):
+            client.username_pw_set(str(info["thing_name"]))
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_subscribe = self._on_subscribe
